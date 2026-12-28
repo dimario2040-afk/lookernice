@@ -1,0 +1,123 @@
+"""Конфигурация SongBot (только env, без обязательных платных сервисов)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+_ROOT = Path(__file__).resolve().parent.parent
+_PKG = Path(__file__).resolve().parent
+# Сначала корневой .env (там уже лежат бесплатные LLM-ключи проекта), потом songbot/.env.
+load_dotenv(_ROOT / ".env")
+load_dotenv(_PKG / ".env")
+
+
+def _env(name: str, default: str = "") -> str:
+    return (os.getenv(name) or default).strip()
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(_env(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _float(name: str, default: float) -> float:
+    try:
+        return float(_env(name, str(default)))
+    except ValueError:
+        return default
+
+
+# --- Telegram ---------------------------------------------------------------
+# Свой токен от @BotFather для отдельного бота. НЕ используем TELEGRAM_TOKEN
+# (это токен MOG-бота — иначе два сервиса подерутся за webhook).
+TELEGRAM_TOKEN = _env("SONGBOT_TELEGRAM_TOKEN") or _env("SONG_TELEGRAM_TOKEN")
+PUBLIC_BASE_URL = _env("RENDER_EXTERNAL_URL") or _env("PUBLIC_URL")
+if not PUBLIC_BASE_URL and _env("FLY_APP_NAME"):
+    # Fly.io сам подставляет FLY_APP_NAME → публичный HTTPS-URL приложения.
+    PUBLIC_BASE_URL = f"https://{_env('FLY_APP_NAME')}.fly.dev"
+if not PUBLIC_BASE_URL and (_env("HF_SPACE_HOST") or _env("SPACE_HOST")):
+    # Hugging Face Space (на случай платного Docker Space / PRO).
+    _hf_host = (_env("HF_SPACE_HOST") or _env("SPACE_HOST")).split(",")[0].strip()
+    PUBLIC_BASE_URL = f"https://{_hf_host}"
+# Полный URL webhook, который ставим в Telegram. Обычно пусто → берётся
+# PUBLIC_BASE_URL + /webhook/<secret>. Если перед нами роутер-фейловер
+# (Cloudflare Worker), сюда кладут его URL — один и тот же на всех бэкендах.
+WEBHOOK_URL = _env("SONGBOT_WEBHOOK_URL")
+WEBHOOK_SECRET_RAW = _env("SONGBOT_WEBHOOK_SECRET") or _env("WEBHOOK_SECRET")
+PORT = _int("PORT", 8080)
+
+# --- База -------------------------------------------------------------------
+DB_PATH = _env("SONGBOT_DB_PATH", str(_PKG / "songbot.db"))
+
+# --- Лимиты -----------------------------------------------------------------
+DAILY_LIMIT = max(1, _int("SONGBOT_DAILY_LIMIT", 10))
+QUOTA_TZ_OFFSET_HOURS = _int("SONGBOT_QUOTA_TZ_OFFSET", 3)  # МСК по умолчанию
+MAX_QUEUE = max(1, _int("SONGBOT_MAX_QUEUE", 100))
+MAX_TOPIC_LEN = _int("SONGBOT_MAX_TOPIC_LEN", 400)
+WORKERS = max(1, _int("SONGBOT_WORKERS", 1))
+# Круглосуточный анти-сон. ПО УМОЛЧАНИЮ ВЫКЛ: на Render free 750 инстанс-часов
+# в месяц на ВСЕ сервисы аккаунта, а MOG-бот уже занимает почти все. Если
+# songbot держать бодрым 24/7 — часы кончатся и оба сервиса уснут до конца
+# месяца. При KEEPALIVE=0 бот спит между запросами (Telegram/webhook его
+# будит), а пока в очереди есть задачи — пингует себя сам.
+KEEPALIVE = _env("SONGBOT_KEEPALIVE", "0").lower() in ("1", "true", "yes", "on")
+ADMIN_IDS = {
+    int(x)
+    for x in (_env("SONGBOT_ADMIN_IDS") or _env("ADMIN_IDS")).replace(" ", ",").split(",")
+    if x.strip().isdigit()
+}
+
+# --- Suno (неофициальный web API) -------------------------------------------
+# Один cookie: SUNO_COOKIE. Несколько: SUNO_COOKIES (JSON-массив строк) или
+# несколько строк в SUNO_COOKIES (по строке на cookie).
+SUNO_COOKIE = _env("SUNO_COOKIE")
+SUNO_COOKIES_RAW = _env("SUNO_COOKIES")
+SUNO_MODEL = _env("SUNO_MODEL", "chirp-v3-5")
+SUNO_STUDIO_BASE = _env("SUNO_STUDIO_BASE", "https://studio-api.prod.suno.com").rstrip("/")
+SUNO_AUTH_BASE = _env("SUNO_AUTH_BASE", "https://auth.suno.com").rstrip("/")
+SUNO_CLERK_VERSION = _env("SUNO_CLERK_VERSION", "5.117.0")
+SUNO_CLERK_API_VERSION = _env("SUNO_CLERK_API_VERSION", "2025-11-10")
+SUNO_USER_AGENT = _env(
+    "SUNO_USER_AGENT",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+)
+SUNO_WAIT_SECONDS = _float("SUNO_WAIT_SECONDS", 180.0)
+SUNO_POLL_SECONDS = _float("SUNO_POLL_SECONDS", 12.0)
+SUNO_MAX_ACCOUNTS_PER_TASK = max(1, _int("SUNO_MAX_ACCOUNTS_PER_TASK", 3))
+SUNO_COOLDOWN_RATE = _int("SUNO_COOLDOWN_RATE", 1800)       # 429
+SUNO_COOLDOWN_BLOCK = _int("SUNO_COOLDOWN_BLOCK", 300)      # капча/Cloudflare без решения
+SUNO_COOLDOWN_AUTH = _int("SUNO_COOLDOWN_AUTH", 6 * 3600)   # протухший cookie
+SUNO_COOLDOWN_TRANSIENT = _int("SUNO_COOLDOWN_TRANSIENT", 300)
+
+# 2Captcha / ruCaptcha (необязательно, платно). Если ключа нет — при капче
+# Suno-провайдер просто уступает следующему уровню водопада.
+TWOCAPTCHA_KEY = _env("TWOCAPTCHA_KEY") or _env("RUCAPTCHA_KEY")
+TWOCAPTCHA_BASE_URL = _env("TWOCAPTCHA_BASE_URL", "https://2captcha.com").rstrip("/")
+SUNO_HCAPTCHA_SITEKEY = _env("SUNO_HCAPTCHA_SITEKEY")
+
+# --- Hugging Face MusicGen (необязательно, бесплатный токен) -----------------
+HF_TOKEN = _env("HF_TOKEN") or _env("HUGGINGFACE_API_KEY")
+HF_MUSIC_MODELS = [
+    m.strip()
+    for m in _env("HF_MUSIC_MODELS", "facebook/musicgen-small,facebook/musicgen-medium").split(",")
+    if m.strip()
+]
+HF_TIMEOUT = _float("HF_TIMEOUT", 150.0)
+
+# --- LLM для текста песни ---------------------------------------------------
+# Порядок: Groq → Gemini → z.ai → OpenRouter → AIHubMix → DashScope.
+# Ключи те же, что у основного бота (см. корневой .env.example).
+SONGBOT_LLM_TIMEOUT = _float("SONGBOT_LLM_TIMEOUT", 15.0)
+SONGBOT_LLM_DEADLINE = _float("SONGBOT_LLM_DEADLINE", 45.0)
+
+# --- Локальный синтез -------------------------------------------------------
+SONGBOT_SR = _int("SONGBOT_SR", 32000)
+SONGBOT_MP3_BITRATE = _int("SONGBOT_MP3_BITRATE", 128)
+
+# --- Прочее -----------------------------------------------------------------
+APP_VERSION = "0.1.0"

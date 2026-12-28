@@ -1,0 +1,99 @@
+# SongBot: деплой на Fly.io (primary) + опциональный anti-sleep на Render (standby).
+#
+#   * push в main / workflow_dispatch:
+#       - deploy_fly: если задан secret FLY_API_TOKEN — собирает Docker-образ из
+#         songbot/ и выкатывает ОДНУ машину на Fly.io (--ha=false, иначе 2 машины
+#         и выход за бесплатные $5/мес);
+#       - deploy (Render): если задан secret SONGBOT_DEPLOY_HOOK — дёргает деплой
+#         standby-сервиса на Render.
+#   * schedule (*/10): пингует vars.SONGBOT_URL, ТОЛЬКО если vars.SONGBOT_KEEPALIVE == '1'.
+#     По умолчанию не пингует: Fly всегда онлайн, а Render-standby должен спать
+#     (750 free instance-hours/мес на весь workspace).
+#
+# Настройка (один раз):
+#   secrets: FLY_API_TOKEN, SONGBOT_DEPLOY_HOOK (опц.)
+#   vars:    SONGBOT_URL=https://melodycreate-bot.fly.dev
+name: songbot-keepalive
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: songbot-deploy
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping SongBot (anti-sleep)
+        env:
+          URL: ${{ vars.SONGBOT_URL }}
+          KEEPALIVE: ${{ vars.SONGBOT_KEEPALIVE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$URL" ]; then
+            echo "vars.SONGBOT_URL не задан — skip."
+            exit 0
+          fi
+          if [ "$KEEPALIVE" != "1" ]; then
+            echo "SONGBOT_KEEPALIVE != 1 — не пингую (Fly не спит, Render-standby пусть спит)."
+            exit 0
+          fi
+          for path in /healthz /; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 90 "$URL$path" || echo "000")
+            echo "GET $path -> $code"
+          done
+
+  deploy_fly:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Deploy SongBot to Fly.io (1 machine)
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FLY_API_TOKEN:-}" ]; then
+            echo "Secret FLY_API_TOKEN не задан — skip (см. songbot/scripts/fly_setup.ps1)."
+            exit 0
+          fi
+          APP=$(sed -n 's/^app = "\(.*\)"/\1/p' songbot/fly.toml | head -1)
+          REGION=$(sed -n 's/^primary_region = "\(.*\)"/\1/p' songbot/fly.toml | head -1)
+          echo "app=$APP region=$REGION"
+          # App и volume создаются один раз (идемпотентно).
+          if ! flyctl status -a "$APP" >/dev/null 2>&1; then
+            flyctl apps create "$APP"
+          fi
+          if ! flyctl volumes list -a "$APP" 2>/dev/null | grep -q songbot_data; then
+            flyctl volumes create songbot_data -a "$APP" -r "$REGION" -s 1 -y
+          fi
+          cd songbot
+          flyctl deploy --remote-only --ha=false --yes
+
+  deploy_render_standby:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger SongBot Render standby deploy
+        env:
+          HOOK: ${{ secrets.SONGBOT_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$HOOK" ]; then
+            echo "Secret SONGBOT_DEPLOY_HOOK не задан — skip."
+            exit 0
+          fi
+          echo "Triggering SongBot Render deploy via hook..."
+          curl -fsS -X POST "$HOOK" || true

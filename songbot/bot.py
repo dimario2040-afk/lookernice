@@ -1,0 +1,983 @@
+"""SongBot — бесплатный Telegram-бот, который сочиняет и присылает песни.
+
+Поток: тема → настроение → жанр → вокал → подтверждение → очередь (SQLite) →
+воркер: текст (бесплатный LLM-водопад) → звук (Suno cookie-пул → HF → локальный
+синтез) → отправка MP3 + обложка + текст песни.
+
+Пользователь никогда не платит. Админ платит только если сам захочет добавить
+необязательные ключи (TWOCAPTCHA_KEY / HF_TOKEN / платный Suno-аккаунт).
+"""
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+import re
+import secrets
+import time
+from typing import Any
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    ErrorEvent,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+
+from . import audio_utils, config, db, llm, pipeline
+from .providers.base import TaskCancelled
+
+log = logging.getLogger("songbot.bot")
+
+_START_TS = time.time()
+_HB_TS = time.time()
+router = Router()
+
+
+async def _heartbeat_loop() -> None:
+    """Тикает независимо от воркера — внешний роутер по hb_age понимает,
+    что процесс жив (даже если прямо сейчас идёт долгая генерация)."""
+    global _HB_TS
+    while True:
+        _HB_TS = time.time()
+        await asyncio.sleep(5.0)
+
+
+@router.errors()
+async def on_error(event: ErrorEvent) -> bool:
+    log.error("Необработанная ошибка апдейта: %s", event.exception, exc_info=event.exception)
+    return True
+
+# --------------------------------------------------------------------- данные
+
+MOODS = [
+    ("fun", "😄 Весёлое"),
+    ("sad", "😢 Грустное"),
+    ("angry", "😠 Злое"),
+    ("epic", "🔥 Эпичное"),
+    ("absurd", "🤪 Абсурд / треш"),
+    ("auto", "🎲 На выбор"),
+]
+GENRES = [
+    ("pop", "🎤 Поп"),
+    ("rap", "🎧 Рэп"),
+    ("rock", "🎸 Рок"),
+    ("metal", "🤘 Метал"),
+    ("chanson", "🪗 Шансон"),
+    ("electronic", "🎛 Электроника"),
+    ("folk", "🪕 Фолк"),
+    ("disco", "🕺 Диско"),
+    ("lofi", "🌙 Lo-fi"),
+    ("auto", "🎲 Авто"),
+]
+VOCALS = [
+    ("male", "👨 Мужской"),
+    ("female", "👩 Женский"),
+    ("instrumental", "🎹 Инструментал"),
+    ("auto", "🎲 Авто"),
+]
+
+MOOD_LABEL = dict(MOODS)
+GENRE_LABEL = dict(GENRES)
+VOCAL_LABEL = dict(VOCALS)
+PROVIDER_LABEL = {
+    "suno": "Suno",
+    "hf-musicgen": "HF MusicGen",
+    "local-synth": "локальный синтез (демо)",
+}
+
+HELP_TEXT = (
+    "🎵 <b>SongBot</b> — бесплатный генератор песен.\n\n"
+    "Как это работает:\n"
+    "1. /song — расскажи тему (можно трэш, шутку, что угодно).\n"
+    "2. Выбери настроение, жанр и вокал кнопками.\n"
+    "3. Подтверди — песня встанет в очередь, обычно 3–7 минут.\n"
+    "4. Бот пришлёт аудио, обложку и текст.\n\n"
+    "Команды:\n"
+    "/song — создать песню\n"
+    "/status — что с моей задачей\n"
+    "/cancel — отменить текущую задачу\n"
+    "/quota — сколько генераций осталось\n"
+    "/ping — проверить, жив ли бот\n\n"
+    f"Лимит: {config.DAILY_LIMIT} песен в сутки, одна задача одновременно.\n"
+    "Всё бесплатно — платить не нужно."
+)
+
+
+class SongForm(StatesGroup):
+    topic = State()
+    mood = State()
+    genre = State()
+    vocal = State()
+    confirm = State()
+
+
+# ---------------------------------------------------------------------- клавиатуры
+
+
+def _kb(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows
+        ]
+    )
+
+
+def _main_kb() -> InlineKeyboardMarkup:
+    return _kb(
+        [
+            [("🎵 Создать песню", "new")],
+            [("📊 Статус", "status"), ("🎫 Квота", "quota")],
+            [("❓ Помощь", "help")],
+        ]
+    )
+
+
+def _cancel_kb() -> InlineKeyboardMarkup:
+    return _kb([[("❌ Отмена", "x:form")]])
+
+
+def _choice_kb(items: list[tuple[str, str]], prefix: str) -> InlineKeyboardMarkup:
+    rows: list[list[tuple[str, str]]] = []
+    for i in range(0, len(items), 2):
+        rows.append([(label, f"{prefix}:{value}") for value, label in items[i : i + 2]])
+    rows.append([("❌ Отмена", "x:form")])
+    return _kb(rows)
+
+
+def _confirm_kb() -> InlineKeyboardMarkup:
+    return _kb(
+        [
+            [("🚀 Создать", "go"), ("🔁 Заново", "redo")],
+            [("❌ Отмена", "x:form")],
+        ]
+    )
+
+
+def _task_kb(task_id: int) -> InlineKeyboardMarkup:
+    return _kb([[("📊 Статус", "status"), ("🛑 Отменить", f"abort:{task_id}")]])
+
+
+# ---------------------------------------------------------------------- утилиты
+
+
+def _esc(text: str) -> str:
+    return html.escape(str(text or ""), quote=False)
+
+
+async def _send(
+    bot: Bot, chat_id: int, text: str, kb: InlineKeyboardMarkup | None = None
+) -> Message | None:
+    try:
+        return await bot.send_message(
+            chat_id, text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True
+        )
+    except TelegramAPIError as exc:
+        log.warning("send_message в %s не удался: %s", chat_id, exc)
+        return None
+
+
+def _quota_text(used: int) -> str:
+    left = max(0, config.DAILY_LIMIT - used)
+    return (
+        f"🎫 Сегодня использовано: <b>{used}</b> из {config.DAILY_LIMIT}\n"
+        f"Осталось: <b>{left}</b>\n"
+        "Лимит сбрасывается в полночь (МСК)."
+    )
+
+
+def _status_text(task: dict[str, Any] | None) -> str:
+    if not task:
+        return "📊 Активных задач нет. Создать песню — /song"
+    status = task["status"]
+    title = f" «{_esc(task['title'])}»" if task.get("title") else ""
+    if status == "pending":
+        return f"⏳ Задача #{task['id']}{title} в очереди."
+    if status == "processing":
+        return f"🎛 Задача #{task['id']}{title} генерируется — скоро пришлю."
+    if status == "done":
+        return f"✅ Последняя задача #{task['id']}{title} готова — аудио выше."
+    if status == "cancelled":
+        return f"🛑 Задача #{task['id']} отменена."
+    err = f"\nПричина: <code>{_esc(task.get('error', '')[:300])}</code>" if task.get("error") else ""
+    return f"😔 Последняя задача #{task['id']} не удалась.{err}"
+
+
+async def _start_form(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    state: FSMContext,
+    edit_message: Message | None = None,
+) -> None:
+    await state.clear()
+    await state.set_data({})
+    active = await db.get_active_task(user_id)
+    if active:
+        text = (
+            f"⏳ У тебя уже есть задача #{active['id']} в работе.\n"
+            "Дождись её или отмени командой /cancel."
+        )
+        if edit_message is not None:
+            await edit_message.edit_text(text, reply_markup=_task_kb(active["id"]))
+        else:
+            await _send(bot, chat_id, text, _task_kb(active["id"]))
+        return
+    used = await db.count_user_tasks_today(user_id)
+    if used >= config.DAILY_LIMIT:
+        text = (
+            f"🎫 Лимит на сегодня исчерпан ({used}/{config.DAILY_LIMIT}).\n"
+            "Возвращайся после полуночи по МСК — снова будет бесплатно."
+        )
+        if edit_message is not None:
+            await edit_message.edit_text(text)
+        else:
+            await _send(bot, chat_id, text)
+        return
+    await state.set_state(SongForm.topic)
+    await state.set_data({})
+    text = (
+        "🎤 <b>О чём споём?</b>\n"
+        "Напиши тему одним сообщением — можно абсурд, шутку, про кота, про работу, что угодно.\n\n"
+        "<i>Например: «кот съел пельмени и ушёл в закат» или «залупа в духе покемонов».</i>"
+    )
+    if edit_message is not None:
+        await edit_message.edit_text(text, reply_markup=_cancel_kb())
+    else:
+        await _send(bot, chat_id, text, _cancel_kb())
+
+
+async def _guarded_edit(cb: CallbackQuery, text: str, kb: InlineKeyboardMarkup | None = None) -> None:
+    if cb.message is None:
+        return
+    try:
+        await cb.message.edit_text(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc):
+            log.info("edit_text: %s", exc)
+            try:
+                await cb.message.answer(text, reply_markup=kb, parse_mode="HTML")
+            except TelegramError:
+                pass
+
+
+async def _draft(state: FSMContext) -> dict[str, Any]:
+    try:
+        return dict(await state.get_data())
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+# ---------------------------------------------------------------------- команды
+
+
+@router.message(CommandStart())
+async def on_start(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    name = _esc(message.from_user.first_name or "друг")
+    await _send(
+        message.bot,
+        message.chat.id,
+        f"Привет, <b>{name}</b>! 👋\n\n"
+        "Я сочиняю песни по твоему запросу: ты пишешь тему, я присылаю готовый трек "
+        "с обложкой и текстом. <b>Полностью бесплатно.</b>\n\n"
+        f"Жми кнопку ниже или /song. Лимит — {config.DAILY_LIMIT} песен в день.",
+        _main_kb(),
+    )
+
+
+@router.message(Command("help"))
+async def on_help(message: Message, state: FSMContext) -> None:
+    await _send(message.bot, message.chat.id, HELP_TEXT, _main_kb())
+
+
+@router.message(Command("ping"))
+async def on_ping(message: Message) -> None:
+    await _send(message.bot, message.chat.id, "🏓 pong — бот жив.")
+
+
+@router.message(Command("song", "new", "create"))
+async def on_song(message: Message, state: FSMContext) -> None:
+    await _start_form(message.bot, message.chat.id, message.from_user.id, state)
+
+
+@router.message(Command("status"))
+async def on_status(message: Message) -> None:
+    active = await db.get_active_task(message.from_user.id)
+    if active is None:
+        active = await db.get_last_task(message.from_user.id)
+    extra = ""
+    if active and active["status"] == "pending":
+        pos = await db.queue_position(active["id"])
+        extra = f"\nПозиция в очереди: {pos}"
+    await _send(message.bot, message.chat.id, _status_text(active) + extra)
+
+
+@router.message(Command("quota"))
+async def on_quota(message: Message) -> None:
+    used = await db.count_user_tasks_today(message.from_user.id)
+    await _send(message.bot, message.chat.id, _quota_text(used))
+
+
+@router.message(Command("cancel"))
+async def on_cancel(message: Message, state: FSMContext) -> None:
+    active = await db.get_active_task(message.from_user.id)
+    if not active:
+        await state.clear()
+        await _send(message.bot, message.chat.id, "🛑 Активных задач нет — отменять нечего.")
+        return
+    result = await db.cancel_task(active["id"])
+    await state.clear()
+    if result == "cancelled":
+        text = f"🛑 Задача #{active['id']} отменена."
+    elif result == "cancel_requested":
+        text = f"🛑 Задача #{active['id']} остановится при следующей проверке (обычно несколько секунд)."
+    else:
+        text = f"Задача #{active['id']}: статус «{result}», отменять уже нечего."
+    await _send(message.bot, message.chat.id, text)
+
+
+@router.message(Command("stats"))
+async def on_stats(message: Message) -> None:
+    uid = message.from_user.id
+    if uid not in config.ADMIN_IDS:
+        await _send(message.bot, message.chat.id, "Эта команда только для админа.")
+        return
+    stats = await db.today_stats()
+    prov = await db.provider_counts()
+    pool = await db.suno_pool_summary()
+    llm_targets = llm.targets_summary()
+    lines = [
+        "📈 <b>Статистика SongBot за сегодня (МСК)</b>",
+        f"✅ Готово: {stats['done']} | ⏳ В очереди: {stats['pending']} | 🎛 В работе: {stats['processing']}",
+        f"🛑 Отменено: {stats['cancelled']} | 😔 Ошибок: {stats['failed']}",
+        f"🤖 Провайдеры: {_esc(', '.join(f'{k}={v}' for k, v in prov.items()) or '—')}",
+        f"🍪 Suno-пул: активно {pool['active']}, доступно {pool['available']}, кулдаун {pool['cooling']}",
+        f"🧠 LLM: {_esc(', '.join(llm_targets[:6]) or 'шаблонный автор')}",
+        f"🎵 HF: {'вкл' if config.HF_TOKEN else 'выкл'} | 2captcha: {'вкл' if config.TWOCAPTCHA_KEY else 'выкл'}",
+        f"⏱ Аптайм: {int(time.time() - _START_TS)}с",
+    ]
+    await _send(message.bot, message.chat.id, "\n".join(lines))
+
+
+# ------------------------------------------------------------------------ FSM
+
+
+@router.message(StateFilter(SongForm.topic), F.text)
+async def on_topic(message: Message, state: FSMContext) -> None:
+    text = message.text or ""
+    if text.startswith("/"):
+        await _send(message.bot, message.chat.id, "Не знаю такую команду 🤔 Список — /help")
+        return
+    topic = re.sub(r"\s+", " ", text).strip()
+    if len(topic) < 2:
+        await _send(message.bot, message.chat.id, "🤔 Слишком коротко. Напиши тему хотя бы пару слов.")
+        return
+    if len(topic) > config.MAX_TOPIC_LEN:
+        await _send(
+            message.bot,
+            message.chat.id,
+            f"✂️ Тема длинновата ({len(topic)} симв.). Сократи до {config.MAX_TOPIC_LEN} символов.",
+        )
+        return
+    refusal = llm.is_disallowed(topic)
+    if refusal:
+        await _send(message.bot, message.chat.id, f"🚫 {_esc(refusal)}")
+        return
+    if not message.from_user:
+        return
+    # Повторная проверка лимита: пользователь мог создать задачу в другом окне.
+    active = await db.get_active_task(message.from_user.id)
+    if active:
+        await state.clear()
+        await _send(
+            message.bot,
+            message.chat.id,
+            f"⏳ Уже есть задача #{active['id']} в работе. /status — подробнее, /cancel — отменить.",
+        )
+        return
+    used = await db.count_user_tasks_today(message.from_user.id)
+    if used >= config.DAILY_LIMIT:
+        await state.clear()
+        await _send(
+            message.bot,
+            message.chat.id,
+            f"🎫 Лимит на сегодня исчерпан ({used}/{config.DAILY_LIMIT}).",
+        )
+        return
+
+    await state.update_data(topic=topic)
+    await state.set_state(SongForm.mood)
+    await _send(
+        message.bot,
+        message.chat.id,
+        f"📝 Тема: <b>{_esc(topic)}</b>\n\nКакое настроение у песни?",
+        _choice_kb(MOODS, "mood"),
+    )
+
+
+async def _step_from(state: FSMContext, step: str) -> str:
+    """Выставляет FSM-состояние под текущий шаг формы (в т.ч. после рестарта)."""
+    mapping = {
+        "mood": SongForm.mood,
+        "genre": SongForm.genre,
+        "vocal": SongForm.vocal,
+        "confirm": SongForm.confirm,
+    }
+    if step in mapping:
+        await state.set_state(mapping[step])
+    return str(await state.get_state() or "")
+
+
+@router.callback_query(F.data.startswith("mood:"))
+async def cb_mood(cb: CallbackQuery, state: FSMContext) -> None:
+    value = (cb.data or "").split(":", 1)[1]
+    draft = await _draft(state)
+    if not draft.get("topic"):
+        await cb.answer("Сессия истекла — начни заново командой /song", show_alert=True)
+        return
+    await state.update_data(mood=value)
+    await _step_from(state, "genre")
+    await cb.answer()
+    await _guarded_edit(
+        cb,
+        f"📝 Тема: <b>{_esc(draft['topic'])}</b>\n"
+        f"🎭 Настроение: {MOOD_LABEL.get(value, value)}\n\n"
+        "Выбери жанр:",
+        _choice_kb(GENRES, "genre"),
+    )
+
+
+@router.callback_query(F.data.startswith("genre:"))
+async def cb_genre(cb: CallbackQuery, state: FSMContext) -> None:
+    value = (cb.data or "").split(":", 1)[1]
+    draft = await _draft(state)
+    if not draft.get("topic"):
+        await cb.answer("Сессия истекла — начни заново командой /song", show_alert=True)
+        return
+    await state.update_data(genre=value)
+    await _step_from(state, "vocal")
+    await cb.answer()
+    await _guarded_edit(
+        cb,
+        f"📝 Тема: <b>{_esc(draft['topic'])}</b>\n"
+        f"🎭 Настроение: {MOOD_LABEL.get(draft.get('mood', 'auto'), 'авто')}\n"
+        f"🎸 Жанр: {GENRE_LABEL.get(value, value)}\n\n"
+        "Какой вокал?",
+        _choice_kb(VOCALS, "vocal"),
+    )
+
+
+@router.callback_query(F.data.startswith("vocal:"))
+async def cb_vocal(cb: CallbackQuery, state: FSMContext) -> None:
+    value = (cb.data or "").split(":", 1)[1]
+    draft = await _draft(state)
+    if not draft.get("topic"):
+        await cb.answer("Сессия истекла — начни заново командой /song", show_alert=True)
+        return
+    await state.update_data(vocal=value)
+    await _step_from(state, "confirm")
+    await cb.answer()
+    await _guarded_edit(
+        cb,
+        "🎼 <b>Проверь заказ:</b>\n\n"
+        f"📝 Тема: <b>{_esc(draft['topic'])}</b>\n"
+        f"🎭 Настроение: {MOOD_LABEL.get(draft.get('mood', 'auto'), 'авто')}\n"
+        f"🎸 Жанр: {GENRE_LABEL.get(draft.get('genre', 'auto'), 'авто')}\n"
+        f"🎤 Вокал: {VOCAL_LABEL.get(value, value)}\n\n"
+        "Запускаем генерацию?",
+        _confirm_kb(),
+    )
+
+
+@router.callback_query(F.data == "redo")
+async def cb_redo(cb: CallbackQuery, state: FSMContext) -> None:
+    await cb.answer("Начинаем заново")
+    if cb.from_user and cb.message:
+        await _start_form(cb.bot, cb.message.chat.id, cb.from_user.id, state, edit_message=cb.message)
+
+
+@router.callback_query(F.data == "x:form")
+async def cb_cancel_form(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await cb.answer("Отменено")
+    await _guarded_edit(cb, "❌ Отменено. Когда захочешь — /song.", _main_kb())
+
+
+@router.callback_query(F.data == "go")
+async def cb_go(cb: CallbackQuery, state: FSMContext) -> None:
+    draft = await _draft(state)
+    topic = draft.get("topic")
+    if not topic or not cb.from_user or cb.message is None:
+        await cb.answer("Сессия истекла — начни заново командой /song", show_alert=True)
+        return
+    user_id = cb.from_user.id
+    active = await db.get_active_task(user_id)
+    if active:
+        await cb.answer()
+        await _guarded_edit(
+            cb,
+            f"⏳ Уже есть задача #{active['id']} в работе. Дождись её или /cancel.",
+            _task_kb(active["id"]),
+        )
+        await state.clear()
+        return
+    used = await db.count_user_tasks_today(user_id)
+    if used >= config.DAILY_LIMIT:
+        await cb.answer()
+        await state.clear()
+        await _guarded_edit(cb, f"🎫 Лимит на сегодня исчерпан ({used}/{config.DAILY_LIMIT}).")
+        return
+    task_id = await db.create_task(
+        user_id=user_id,
+        chat_id=cb.message.chat.id,
+        topic=topic,
+        mood=str(draft.get("mood") or "auto"),
+        genre=str(draft.get("genre") or "auto"),
+        vocal=str(draft.get("vocal") or "auto"),
+    )
+    await state.clear()
+    pos = await db.queue_position(task_id)
+    await cb.answer("Принято!")
+    eta = "3–7 минут" if pos <= 1 else "чуть дольше, пока идут задачи впереди"
+    await _guarded_edit(
+        cb,
+        "✅ <b>Принято!</b>\n"
+        f"Задача #{task_id} в очереди (позиция {pos}).\n"
+        f"Обычно занимает {eta}. Пришлю сюда аудио, обложку и текст.\n\n"
+        "Статус — /status, отмена — /cancel.",
+        _task_kb(task_id),
+    )
+
+
+# -------------------------------------------------------------- кнопки-меню
+
+
+@router.callback_query(F.data == "new")
+async def cb_new(cb: CallbackQuery, state: FSMContext) -> None:
+    await cb.answer()
+    if cb.from_user and cb.message:
+        await _start_form(cb.bot, cb.message.chat.id, cb.from_user.id, state, edit_message=cb.message)
+
+
+@router.callback_query(F.data == "help")
+async def cb_help(cb: CallbackQuery) -> None:
+    await cb.answer()
+    await _guarded_edit(cb, HELP_TEXT, _main_kb())
+
+
+@router.callback_query(F.data == "status")
+async def cb_status(cb: CallbackQuery) -> None:
+    await cb.answer()
+    if not cb.from_user or cb.message is None:
+        return
+    active = await db.get_active_task(cb.from_user.id) or await db.get_last_task(cb.from_user.id)
+    text = _status_text(active)
+    if active and active["status"] == "pending":
+        text += f"\nПозиция в очереди: {await db.queue_position(active['id'])}"
+    kb = _task_kb(active["id"]) if active and active["status"] in ("pending", "processing") else _main_kb()
+    await _guarded_edit(cb, text, kb)
+
+
+@router.callback_query(F.data == "quota")
+async def cb_quota(cb: CallbackQuery) -> None:
+    await cb.answer()
+    if not cb.from_user:
+        return
+    used = await db.count_user_tasks_today(cb.from_user.id)
+    await _guarded_edit(cb, _quota_text(used), _main_kb())
+
+
+@router.callback_query(F.data.startswith("abort:"))
+async def cb_abort(cb: CallbackQuery, state: FSMContext) -> None:
+    if not cb.from_user or cb.message is None:
+        await cb.answer()
+        return
+    try:
+        task_id = int((cb.data or "").split(":", 1)[1])
+    except ValueError:
+        await cb.answer("Некорректная задача", show_alert=True)
+        return
+    task = await db.get_task(task_id)
+    if not task or int(task["user_id"]) != int(cb.from_user.id):
+        await cb.answer("Задача не найдена", show_alert=True)
+        return
+    result = await db.cancel_task(task_id)
+    await state.clear()
+    await cb.answer("Отменяю…")
+    if result == "cancelled":
+        text = f"🛑 Задача #{task_id} отменена."
+    elif result == "cancel_requested":
+        text = f"🛑 Задача #{task_id} остановится при следующей проверке."
+    else:
+        text = f"Задача #{task_id}: статус «{result}»."
+    await _guarded_edit(cb, text, _main_kb())
+
+
+# --------------------------------------------------- свободный текст (фолбэк)
+
+
+@router.message(F.text)
+async def on_free_text(message: Message, state: FSMContext) -> None:
+    if (message.text or "").startswith("/"):
+        await _send(message.bot, message.chat.id, "Не знаю такую команду 🤔 Список — /help")
+        return
+    if not message.from_user:
+        return
+    active = await db.get_active_task(message.from_user.id)
+    if active:
+        text = _status_text(active)
+        if active["status"] == "pending":
+            text += f"\nПозиция в очереди: {await db.queue_position(active['id'])}"
+        await _send(message.bot, message.chat.id, text, _task_kb(active["id"]))
+        return
+    st = await state.get_state()
+    if st is not None:
+        draft = await _draft(state)
+        if st == SongForm.mood.state:
+            await _send(
+                message.bot,
+                message.chat.id,
+                "Выбери настроение кнопкой ниже 👇",
+                _choice_kb(MOODS, "mood"),
+            )
+            return
+        if st == SongForm.genre.state:
+            await _send(message.bot, message.chat.id, "Выбери жанр кнопкой ниже 👇", _choice_kb(GENRES, "genre"))
+            return
+        if st == SongForm.vocal.state:
+            await _send(message.bot, message.chat.id, "Выбери вокал кнопкой ниже 👇", _choice_kb(VOCALS, "vocal"))
+            return
+        if st == SongForm.confirm.state and draft.get("topic"):
+            await _send(
+                message.bot,
+                message.chat.id,
+                f"Подтверди заказ кнопкой 👇 (тема: {_esc(draft.get('topic', ''))})",
+                _confirm_kb(),
+            )
+            return
+    await _send(
+        message.bot,
+        message.chat.id,
+        "Чтобы создать песню, напиши /song 🎵",
+        _main_kb(),
+    )
+
+
+# ------------------------------------------------------------------- воркер
+
+
+def _filename(title: str, ext: str) -> str:
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", title or "song").strip(" .")
+    safe = re.sub(r"\s+", " ", safe)[:60] or "song"
+    return f"{safe}.{ext or 'mp3'}"
+
+
+async def process_task(bot: Bot, task: dict[str, Any]) -> None:
+    task_id = int(task["id"])
+    chat_id = int(task["chat_id"])
+    user_id = int(task["user_id"])
+    log.info("Задача #%s: старт (тема=%r)", task_id, task["topic"][:80])
+    try:
+        if await db.is_cancel_requested(task_id):
+            raise TaskCancelled()
+        try:
+            plan = await llm.generate_plan(task["topic"], task["mood"], task["genre"], task["vocal"])
+        except llm.PlanRefusal as exc:
+            await db.finish_task(task_id, "failed", error=f"refusal: {exc}")
+            await _send(bot, chat_id, f"🚫 {_esc(exc)}")
+            return
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Задача #%s: LLM упал", task_id)
+            await db.finish_task(task_id, "failed", error=f"plan: {exc}")
+            await _send(bot, chat_id, "😔 Не смог придумать текст песни. Попробуй ещё раз позже.")
+            return
+
+        await db.save_plan(task_id, plan.title, plan.style, plan.lyrics)
+        log.info("Задача #%s: план «%s» (%s, %s, %d bpm)", task_id, plan.title, plan.source, plan.preset, plan.bpm)
+
+        await _send(
+            bot,
+            chat_id,
+            f"🎼 <b>{_esc(plan.title)}</b>\n"
+            f"🎸 {_esc(GENRE_LABEL.get(task['genre'], task['genre']))} · {_esc(MOOD_LABEL.get(task['mood'], task['mood']))}\n\n"
+            "Генерирую звук… ⏳",
+        )
+
+        try:
+            result = await pipeline.generate_song(plan, cancel_check=lambda: db.is_cancel_requested(task_id))
+        except TaskCancelled:
+            await db.finish_task(task_id, "cancelled")
+            await _send(bot, chat_id, "🛑 Генерация отменена.")
+            return
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Задача #%s: водопад упал", task_id)
+            await db.finish_task(task_id, "failed", error=str(exc))
+            await _send(bot, chat_id, "😔 Не получилось сгенерировать звук. Попробуй ещё раз чуть позже.")
+            return
+
+        if await db.is_cancel_requested(task_id):
+            await db.finish_task(task_id, "cancelled")
+            await _send(bot, chat_id, "🛑 Генерация отменена.")
+            return
+
+        ext, audio = await asyncio.to_thread(
+            audio_utils.normalize_audio, result.audio_bytes, config.SONGBOT_MP3_BITRATE
+        )
+        if not audio:
+            await db.finish_task(task_id, "failed", error="пустое аудио")
+            await _send(bot, chat_id, "😔 Получился пустой файл. Попробуй ещё раз.")
+            return
+
+        provider = result.provider
+        provider_label = PROVIDER_LABEL.get(provider, provider)
+        thumb: bytes | None = None
+        if result.thumbnail:
+            thumb = await asyncio.to_thread(audio_utils.resize_cover, result.thumbnail)
+        if not thumb:
+            thumb = await asyncio.to_thread(audio_utils.make_thumbnail, plan.title, f"SongBot · {provider_label}")
+
+        caption = (
+            f"🎵 <b>{_esc(plan.title)}</b>\n"
+            f"🎚 {_esc(plan.style)}\n"
+            f"🤖 {_esc(provider_label)}"
+        )
+        filename = _filename(plan.title, ext)
+        audio_file = BufferedInputFile(audio, filename=filename)
+        sent = False
+        thumb_file = BufferedInputFile(thumb, filename="cover.jpg") if thumb else None
+        try:
+            await bot.send_audio(
+                chat_id,
+                audio=audio_file,
+                title=plan.title[:64],
+                performer="SongBot",
+                caption=caption,
+                parse_mode="HTML",
+                thumbnail=thumb_file,
+            )
+            sent = True
+        except TelegramBadRequest as exc:
+            log.warning("send_audio с обложкой не удался (%s) — пробую без обложки", exc)
+            try:
+                await bot.send_audio(
+                    chat_id,
+                    audio=BufferedInputFile(audio, filename=filename),
+                    title=plan.title[:64],
+                    performer="SongBot",
+                    caption=caption,
+                    parse_mode="HTML",
+                )
+                sent = True
+            except TelegramAPIError as exc2:
+                log.warning("send_audio не удался: %s", exc2)
+        except TelegramAPIError as exc:
+            log.warning("send_audio не удался: %s", exc)
+
+        if not sent:
+            await db.finish_task(task_id, "failed", error="не удалось отправить аудио в Telegram")
+            await _send(bot, chat_id, "😔 Сгенерировал песню, но не смог отправить файл. Попробуй ещё раз.")
+            return
+
+        if plan.lyrics and not plan.instrumental:
+            lyrics = plan.lyrics.strip()
+            if len(lyrics) > 3800:
+                lyrics = lyrics[:3800] + "…"
+            await _send(bot, chat_id, f"📝 <b>Текст песни</b>\n\n<pre>{_esc(lyrics)}</pre>")
+
+        await db.finish_task(task_id, "done", provider=provider)
+        log.info("Задача #%s: готово (%s, %d КБ)", task_id, provider, len(audio) // 1024)
+    except TaskCancelled:
+        await db.finish_task(task_id, "cancelled")
+        await _send(bot, chat_id, "🛑 Генерация отменена.")
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Задача #%s: необработанная ошибка", task_id)
+        try:
+            await db.finish_task(task_id, "failed", error=str(exc))
+        except Exception:  # noqa: BLE001
+            pass
+        await _send(bot, chat_id, "😔 Внутренняя ошибка при генерации. Попробуй ещё раз позже.")
+
+
+async def worker_loop(bot: Bot, worker_id: int = 1) -> None:
+    log.info("Воркер #%d запущен", worker_id)
+    while True:
+        try:
+            task = await db.claim_next_task()
+        except Exception:  # noqa: BLE001
+            log.exception("Воркер #%d: claim_next_task упал", worker_id)
+            await asyncio.sleep(3.0)
+            continue
+        if task is None:
+            await asyncio.sleep(2.0)
+            continue
+        try:
+            await process_task(bot, task)
+        except Exception:  # noqa: BLE001
+            log.exception("Воркер #%d: process_task упал", worker_id)
+
+
+# ------------------------------------------------------------------- запуск
+
+
+async def _keepalive() -> None:
+    """Анти-сон Render free.
+
+    При KEEPALIVE=1 — пингуем свой /healthz каждые 5 минут постоянно.
+    При KEEPALIVE=0 (по умолчанию) — только пока в очереди есть задачи, чтобы
+    сервис не заснул посреди генерации; в простое спит и не жжёт 750ч/мес.
+    """
+    import aiohttp
+
+    url = f"{config.PUBLIC_BASE_URL}/healthz"
+    await asyncio.sleep(120)
+    while True:
+        try:
+            need_ping = config.KEEPALIVE or (await db.active_tasks_count()) > 0
+        except Exception:  # noqa: BLE001
+            need_ping = config.KEEPALIVE
+        if need_ping:
+            try:
+                async with aiohttp.ClientSession() as s:
+                    async with s.get(url, timeout=aiohttp.ClientTimeout(total=25)) as r:
+                        log.info("keep-alive %s -> %s", url, r.status)
+            except Exception:  # noqa: BLE001
+                log.warning("keep-alive ping не удался", exc_info=True)
+        await asyncio.sleep(300)
+
+
+def _build_dispatcher() -> Dispatcher:
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(router)
+    return dp
+
+
+async def _setup_bot(bot: Bot) -> None:
+    try:
+        from aiogram.types import BotCommand
+
+        await bot.set_my_commands(
+            [
+                BotCommand(command="song", description="🎵 Создать песню"),
+                BotCommand(command="status", description="📊 Статус задачи"),
+                BotCommand(command="quota", description="🎫 Остаток лимита"),
+                BotCommand(command="cancel", description="🛑 Отменить задачу"),
+                BotCommand(command="help", description="❓ Помощь"),
+            ]
+        )
+    except Exception:  # noqa: BLE001
+        log.warning("set_my_commands не удался", exc_info=True)
+
+
+async def _run_webhook(bot: Bot, dp: Dispatcher) -> None:
+    from aiohttp import web
+
+    from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+
+    secret = config.WEBHOOK_SECRET_RAW
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", secret or ""):
+        secret = secrets.token_urlsafe(24)[:32]
+        log.warning("WEBHOOK_SECRET пуст/невалиден — сгенерирован случайный, webhook пересоздастся")
+    hook_path = f"/webhook/{secret}"
+    app = web.Application(client_max_size=16 * 1024 * 1024)
+
+    async def health(_request: object) -> object:
+        try:
+            q = await db.queue_size()
+            active = await db.active_tasks_count()
+        except Exception:  # noqa: BLE001
+            q, active = -1, -1
+        return web.json_response(
+            {
+                "ok": True,
+                "app": "songbot",
+                "ver": config.APP_VERSION,
+                "boot": int(time.time() - _START_TS),
+                "hb_age": round(time.time() - _HB_TS, 1),
+                "queue": q,
+                "active": active,
+            }
+        )
+
+    app.router.add_get("/", health)
+    app.router.add_get("/healthz", health)
+    SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=secret).register(app, path=hook_path)
+    setup_application(app, dp, bot=bot)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", config.PORT).start()
+    log.info("webhook-режим: %s (порт %d)", config.PUBLIC_BASE_URL, config.PORT)
+
+    webhook_url = config.WEBHOOK_URL or f"{config.PUBLIC_BASE_URL}{hook_path}"
+    try:
+        await bot.set_webhook(
+            webhook_url, secret_token=secret, drop_pending_updates=False
+        )
+        log.info("webhook установлен: %s", webhook_url)
+    except Exception:  # noqa: BLE001
+        log.exception("set_webhook не удался — переключаюсь на polling")
+        try:
+            await bot.delete_webhook(drop_pending_updates=False)
+        except Exception:  # noqa: BLE001
+            pass
+        await dp.start_polling(bot)
+        return
+
+    asyncio.create_task(_keepalive())
+    await asyncio.Event().wait()
+
+
+async def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    if not config.TELEGRAM_TOKEN:
+        raise SystemExit(
+            "Нет SONGBOT_TELEGRAM_TOKEN — создай отдельного бота у @BotFather и положи токен в .env"
+        )
+    await db.init_db()
+    requeued = await db.requeue_stale_tasks()
+    synced = await db.sync_suno_accounts()
+    log.info(
+        "SongBot %s: лимит %d/день, LLM=%s, Suno-аккаунтов=%d, HF=%s, 2captcha=%s, переочередено=%d",
+        config.APP_VERSION,
+        config.DAILY_LIMIT,
+        ", ".join(llm.targets_summary()[:6]) or "шаблон",
+        synced,
+        "вкл" if config.HF_TOKEN else "выкл",
+        "вкл" if config.TWOCAPTCHA_KEY else "выкл",
+        requeued,
+    )
+
+    bot = Bot(token=config.TELEGRAM_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = _build_dispatcher()
+
+    asyncio.create_task(_heartbeat_loop())
+    workers = max(1, int(getattr(config, "WORKERS", 1)))
+    for i in range(workers):
+        asyncio.create_task(worker_loop(bot, i + 1))
+
+    await _setup_bot(bot)
+
+    if config.PUBLIC_BASE_URL:
+        await _run_webhook(bot, dp)
+    else:
+        await bot.delete_webhook(drop_pending_updates=True)
+        log.info("polling-режим (PUBLIC_URL/RENDER_EXTERNAL_URL не заданы)")
+        await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

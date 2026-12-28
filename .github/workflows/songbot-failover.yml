@@ -1,0 +1,49 @@
+# SongBot: логический анти-отказыватель БЕЗ Cloudflare (вариант B).
+#
+# Раз в 10 минут (насколько позволяет бесплатный cron GitHub — он бывает
+# неточным, поэтому основной вариант — роутер songbot/router/worker.mjs):
+#   * primary (Fly) жив   -> webhook Telegram смотрит на primary;
+#   * primary мёртв       -> будит и проверяет standby (Render), webhook на standby;
+#   * оба мертвы          -> ничего не трогает (Telegram ретраит).
+#
+# ВАЖНО: если используешь роутер (задан vars.SONGBOT_WEBHOOK_URL), этот workflow
+# сам увидит его в переменных и ничего не будет делать.
+#
+# Необходимые secrets:  SONGBOT_TELEGRAM_TOKEN, SONGBOT_WEBHOOK_SECRET
+# Необходимые vars:     SONGBOT_PRIMARY_URL (https://melodycreate-bot.fly.dev),
+#                       SONGBOT_STANDBY_URL (https://<songbot>.onrender.com, опц.),
+#                       SONGBOT_WEBHOOK_URL (URL роутера, опц.)
+name: songbot-failover
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Принудительно: primary | standby (пусто = авто)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: songbot-failover
+  cancel-in-progress: false
+
+jobs:
+  failover:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check health & switch Telegram webhook
+        env:
+          SONGBOT_TELEGRAM_TOKEN: ${{ secrets.SONGBOT_TELEGRAM_TOKEN }}
+          SONGBOT_WEBHOOK_SECRET: ${{ secrets.SONGBOT_WEBHOOK_SECRET }}
+          SONGBOT_PRIMARY_URL: ${{ vars.SONGBOT_PRIMARY_URL }}
+          SONGBOT_STANDBY_URL: ${{ vars.SONGBOT_STANDBY_URL }}
+          SONGBOT_WEBHOOK_URL: ${{ vars.SONGBOT_WEBHOOK_URL }}
+          SONGBOT_FORCE_TARGET: ${{ github.event.inputs.target }}
+        run: python3 songbot/scripts/failover.py

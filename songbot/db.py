@@ -1,0 +1,374 @@
+"""SQLite-слой SongBot: очередь задач, квоты, пул Suno-аккаунтов."""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from typing import Any
+
+import aiosqlite
+
+from . import config
+
+_db: aiosqlite.Connection | None = None
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    topic TEXT NOT NULL DEFAULT '',
+    mood TEXT NOT NULL DEFAULT '',
+    genre TEXT NOT NULL DEFAULT '',
+    vocal TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    style TEXT NOT NULL DEFAULT '',
+    lyrics TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    provider TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    started_at REAL NOT NULL DEFAULT 0,
+    finished_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, id);
+CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(user_id, created_at);
+
+CREATE TABLE IF NOT EXISTS suno_accounts (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    cookie TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    cooldown_until REAL NOT NULL DEFAULT 0,
+    last_used REAL NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    added_at REAL NOT NULL
+);
+"""
+
+
+async def init_db(path: str | None = None) -> None:
+    global _db
+    if _db is not None:
+        return
+    _db = await aiosqlite.connect(path or config.DB_PATH)
+    _db.row_factory = aiosqlite.Row
+    await _db.executescript(_SCHEMA)
+    await _db.commit()
+
+
+async def close_db() -> None:
+    global _db
+    if _db is not None:
+        await _db.close()
+        _db = None
+
+
+def _conn() -> aiosqlite.Connection:
+    if _db is None:
+        raise RuntimeError("db.init_db() не вызван")
+    return _db
+
+
+# --------------------------------------------------------------------- задачи
+
+
+def msk_day_start(now: float | None = None) -> float:
+    """Начало текущих суток в часовом поясе квоты (МСК = UTC+3)."""
+    now = time.time() if now is None else now
+    off = config.QUOTA_TZ_OFFSET_HOURS * 3600
+    return now - ((now + off) % 86400)
+
+
+async def count_user_tasks_today(user_id: int, now: float | None = None) -> int:
+    """Сколько генераций пользователь уже потратил сегодня (без отменённых и упавших)."""
+    now = time.time() if now is None else now
+    start = msk_day_start(now)
+    rows = await _fetchall(
+        "SELECT COUNT(*) AS n FROM tasks WHERE user_id=? AND created_at>=? "
+        "AND status IN ('pending','processing','done')",
+        (user_id, start),
+    )
+    return int(rows[0]["n"]) if rows else 0
+
+
+async def get_active_task(user_id: int) -> dict[str, Any] | None:
+    rows = await _fetchall(
+        "SELECT * FROM tasks WHERE user_id=? AND status IN ('pending','processing') "
+        "ORDER BY id DESC LIMIT 1",
+        (user_id,),
+    )
+    return dict(rows[0]) if rows else None
+
+
+async def get_last_task(user_id: int) -> dict[str, Any] | None:
+    rows = await _fetchall(
+        "SELECT * FROM tasks WHERE user_id=? ORDER BY id DESC LIMIT 1", (user_id,)
+    )
+    return dict(rows[0]) if rows else None
+
+
+async def get_task(task_id: int) -> dict[str, Any] | None:
+    rows = await _fetchall("SELECT * FROM tasks WHERE id=?", (task_id,))
+    return dict(rows[0]) if rows else None
+
+
+async def queue_size() -> int:
+    rows = await _fetchall("SELECT COUNT(*) AS n FROM tasks WHERE status='pending'")
+    return int(rows[0]["n"]) if rows else 0
+
+
+async def active_tasks_count() -> int:
+    """Сколько задач в очереди или в работе (pending + processing)."""
+    rows = await _fetchall(
+        "SELECT COUNT(*) AS n FROM tasks WHERE status IN ('pending','processing')"
+    )
+    return int(rows[0]["n"]) if rows else 0
+
+
+async def queue_position(task_id: int) -> int:
+    rows = await _fetchall(
+        "SELECT COUNT(*) AS n FROM tasks WHERE status='pending' AND id<=?", (task_id,)
+    )
+    return int(rows[0]["n"]) if rows else 0
+
+
+async def create_task(
+    user_id: int,
+    chat_id: int,
+    topic: str,
+    mood: str,
+    genre: str,
+    vocal: str,
+) -> int:
+    cur = await _conn().execute(
+        "INSERT INTO tasks (user_id, chat_id, topic, mood, genre, vocal, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (user_id, chat_id, topic, mood, genre, vocal, time.time()),
+    )
+    await _conn().commit()
+    return int(cur.lastrowid)
+
+
+async def cancel_task(task_id: int) -> str:
+    """Отменяет pending сразу; processing помечает флагом. Возвращает итог."""
+    row = await get_task(task_id)
+    if not row:
+        return "missing"
+    if row["status"] == "pending":
+        await _conn().execute(
+            "UPDATE tasks SET status='cancelled', finished_at=? WHERE id=?",
+            (time.time(), task_id),
+        )
+        await _conn().commit()
+        return "cancelled"
+    if row["status"] == "processing":
+        await _conn().execute(
+            "UPDATE tasks SET cancel_requested=1 WHERE id=?", (task_id,)
+        )
+        await _conn().commit()
+        return "cancel_requested"
+    return row["status"]
+
+
+async def is_cancel_requested(task_id: int) -> bool:
+    row = await get_task(task_id)
+    return bool(row and (row["cancel_requested"] or row["status"] == "cancelled"))
+
+
+async def claim_next_task() -> dict[str, Any] | None:
+    """Атомарно берёт старейшую pending-задачу (один воркер, но на всякий случай)."""
+    row = await _fetchone(
+        "SELECT * FROM tasks WHERE status='pending' ORDER BY id ASC LIMIT 1"
+    )
+    if not row:
+        return None
+    cur = await _conn().execute(
+        "UPDATE tasks SET status='processing', started_at=? WHERE id=? AND status='pending'",
+        (time.time(), row["id"]),
+    )
+    await _conn().commit()
+    if cur.rowcount != 1:
+        return None
+    return await get_task(row["id"])
+
+
+async def requeue_stale_tasks() -> int:
+    """После рестарта процесса задачи, зависшие в processing, возвращаем в очередь."""
+    cur = await _conn().execute(
+        "UPDATE tasks SET status='pending', started_at=0 WHERE status='processing'"
+    )
+    await _conn().commit()
+    return int(cur.rowcount or 0)
+
+
+async def save_plan(task_id: int, title: str, style: str, lyrics: str) -> None:
+    await _conn().execute(
+        "UPDATE tasks SET title=?, style=?, lyrics=? WHERE id=?",
+        (title[:200], style[:400], lyrics, task_id),
+    )
+    await _conn().commit()
+
+
+async def finish_task(
+    task_id: int,
+    status: str,
+    *,
+    provider: str = "",
+    error: str = "",
+) -> None:
+    await _conn().execute(
+        "UPDATE tasks SET status=?, provider=?, error=?, finished_at=? WHERE id=?",
+        (status, provider, error[:1000], time.time(), task_id),
+    )
+    await _conn().commit()
+
+
+async def today_stats(now: float | None = None) -> dict[str, int]:
+    now = time.time() if now is None else now
+    start = msk_day_start(now)
+    rows = await _fetchall(
+        "SELECT status, COUNT(*) AS n FROM tasks WHERE created_at>=? GROUP BY status",
+        (start,),
+    )
+    out = {"pending": 0, "processing": 0, "done": 0, "failed": 0, "cancelled": 0}
+    for r in rows:
+        if r["status"] in out:
+            out[r["status"]] = int(r["n"])
+    return out
+
+
+async def provider_counts(now: float | None = None) -> dict[str, int]:
+    now = time.time() if now is None else now
+    start = msk_day_start(now)
+    rows = await _fetchall(
+        "SELECT provider, COUNT(*) AS n FROM tasks WHERE created_at>=? "
+        "AND status='done' AND provider!='' GROUP BY provider",
+        (start,),
+    )
+    return {str(r["provider"]): int(r["n"]) for r in rows}
+
+
+# ------------------------------------------------------------ пул Suno cookie
+
+
+def cookie_id(cookie: str) -> str:
+    return hashlib.sha256(cookie.encode("utf-8")).hexdigest()[:16]
+
+
+def parse_env_cookies() -> list[tuple[str, str]]:
+    """Возвращает [(label, cookie), ...] из SUNO_COOKIE / SUNO_COOKIES."""
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(label: str, cookie: str) -> None:
+        cookie = cookie.strip()
+        if not cookie or cookie in seen:
+            return
+        seen.add(cookie)
+        out.append((label, cookie))
+
+    if config.SUNO_COOKIE:
+        add("env:suno_cookie", config.SUNO_COOKIE)
+    raw = config.SUNO_COOKIES_RAW
+    if raw:
+        items: list[str] = []
+        if raw.lstrip().startswith("["):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    items = [str(x) for x in parsed]
+            except (ValueError, TypeError):
+                items = []
+        if not items:
+            # По строке на cookie; также допускаем разделитель "|||".
+            items = [x for x in raw.replace("|||", "\n").splitlines() if x.strip()]
+        for i, cookie in enumerate(items, 1):
+            add(f"env:pool#{i}", cookie)
+    return out
+
+
+async def sync_suno_accounts() -> int:
+    """Импортирует cookie из env в БД. Env — источник правды, если он задан."""
+    env_accounts = parse_env_cookies()
+    now = time.time()
+    if env_accounts:
+        ids = [cookie_id(c) for _, c in env_accounts]
+        await _conn().execute("UPDATE suno_accounts SET active=0")
+        for label, cookie in env_accounts:
+            cid = cookie_id(cookie)
+            await _conn().execute(
+                "INSERT INTO suno_accounts (id, label, cookie, active, added_at) "
+                "VALUES (?, ?, ?, 1, ?) "
+                "ON CONFLICT(id) DO UPDATE SET label=excluded.label, active=1",
+                (cid, label, cookie, now),
+            )
+        placeholders = ",".join("?" for _ in ids)
+        await _conn().execute(
+            f"UPDATE suno_accounts SET active=1 WHERE id IN ({placeholders})", ids
+        )
+    await _conn().commit()
+    rows = await _fetchall("SELECT COUNT(*) AS n FROM suno_accounts WHERE active=1")
+    return int(rows[0]["n"]) if rows else 0
+
+
+async def get_available_suno_accounts(
+    now: float | None = None, limit: int = 3
+) -> list[dict[str, Any]]:
+    now = time.time() if now is None else now
+    rows = await _fetchall(
+        "SELECT * FROM suno_accounts WHERE active=1 AND cooldown_until<=? "
+        "ORDER BY last_used ASC, added_at ASC LIMIT ?",
+        (now, limit),
+    )
+    return [dict(r) for r in rows]
+
+
+async def touch_suno_account(account_id: str) -> None:
+    await _conn().execute(
+        "UPDATE suno_accounts SET last_used=?, last_error='' WHERE id=?",
+        (time.time(), account_id),
+    )
+    await _conn().commit()
+
+
+async def cooldown_suno_account(
+    account_id: str, seconds: float, error: str, now: float | None = None
+) -> None:
+    now = time.time() if now is None else now
+    until = now + max(1.0, seconds)
+    await _conn().execute(
+        "UPDATE suno_accounts SET cooldown_until=?, last_used=?, last_error=? WHERE id=?",
+        (until, now, error[:500], account_id),
+    )
+    await _conn().commit()
+
+
+async def suno_pool_summary(now: float | None = None) -> dict[str, Any]:
+    now = time.time() if now is None else now
+    rows = await _fetchall("SELECT active, cooldown_until FROM suno_accounts")
+    total = len(rows)
+    active = sum(1 for r in rows if r["active"])
+    available = sum(
+        1 for r in rows if r["active"] and float(r["cooldown_until"] or 0) <= now
+    )
+    return {
+        "total": total,
+        "active": active,
+        "available": available,
+        "cooling": max(0, active - available),
+    }
+
+
+# ------------------------------------------------------------------ helpers
+
+
+async def _fetchall(sql: str, params: tuple = ()) -> list[aiosqlite.Row]:
+    async with _conn().execute(sql, params) as cur:
+        return list(await cur.fetchall())
+
+
+async def _fetchone(sql: str, params: tuple = ()) -> aiosqlite.Row | None:
+    async with _conn().execute(sql, params) as cur:
+        return await cur.fetchone()

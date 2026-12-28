@@ -1,0 +1,11 @@
+aiogram>=3.13,<4
+aiohttp>=3.9
+aiosqlite>=0.20
+python-dotenv>=1.0
+numpy>=1.26
+Pillow>=10.0
+# MP3-кодировщик для локального синтеза (колесо есть под Linux/Windows, Python 3.10–3.13).
+# Если не установится — синтез отдаст WAV, Telegram его тоже проигрывает.
+lameenc>=1.7
+# ffmpeg для конвертации FLAC/OGG от HF в MP3 (опционально, но полезно).
+imageio-ffmpeg>=0.5

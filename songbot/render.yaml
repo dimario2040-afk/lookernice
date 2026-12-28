@@ -1,0 +1,64 @@
+# Пример описания Render-сервиса SongBot как STANDBY (основной хост — Fly.io, см. fly.toml).
+# Корневой render.yaml (MOG) не изменён. Создай сервис вручную в дашборде
+# Render с такими же параметрами или подключи этот файл как отдельный Blueprint.
+# ВАЖНО: SONGBOT_WEBHOOK_SECRET должен совпадать с Fly и (если используется)
+# GitHub secret; при работе через роутер задай SONGBOT_WEBHOOK_URL (URL воркера).
+services:
+  - type: web
+    name: songbot
+    runtime: python
+    plan: free
+    region: frankfurt
+    branch: main
+    autoDeploy: true
+    buildCommand: pip install --upgrade pip && pip install -r songbot/requirements.txt
+    startCommand: python -m songbot
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.1"
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      # Свой токен отдельного бота из @BotFather (не TELEGRAM_TOKEN MOG-бота!)
+      - key: SONGBOT_TELEGRAM_TOKEN
+        sync: false
+      # Секрет webhook: ОДИНАКОВЫЙ на Fly и Render (не generateValue, а своё значение)
+      - key: SONGBOT_WEBHOOK_SECRET
+        sync: false
+      # Полный URL webhook через роутер (Cloudflare Worker) + /webhook/<secret>; пусто = напрямую
+      - key: SONGBOT_WEBHOOK_URL
+        sync: false
+      - key: SONGBOT_DAILY_LIMIT
+        value: "10"
+      # 0 = не жечь 750 инстанс-часов Render free впустую (см. README)
+      - key: SONGBOT_KEEPALIVE
+        value: "0"
+      # Бесплатные LLM-ключи (те же, что у MOG-бота) — можно добавить любые
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: MODEL_BASE_URL
+        value: https://open.bigmodel.cn/api/paas/v4
+      - key: MODEL_NAME
+        value: glm-4.6v-flash
+      - key: MODEL_API_KEY
+        sync: false
+      - key: AIHUBMIX_API_KEY
+        sync: false
+      - key: DASHSCOPE_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      # Необязательно: пул Suno cookie, 2captcha, HF
+      - key: SUNO_COOKIE
+        sync: false
+      - key: SUNO_COOKIES
+        sync: false
+      - key: TWOCAPTCHA_KEY
+        sync: false
+      - key: HF_TOKEN
+        sync: false
+      # Кому показывать /stats (Telegram ID через запятую)
+      - key: SONGBOT_ADMIN_IDS
+        sync: false

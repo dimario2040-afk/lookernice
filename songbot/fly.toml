@@ -1,0 +1,38 @@
+# Fly.io: всегда включённая машина 512 МБ с постоянным диском (SQLite).
+# На Free-плане Fly с привязанной картой дают $5 usage/мес:
+#   512MB shared-cpu-1x = $3.69/мес + том 1 ГБ = $0.15/мес  →  ~$3.84 < $5  →  $0.
+# Важно: деплоить ОДНУ машину:  fly deploy --ha=false  (иначе Fly создаст 2 и выйдет за $5).
+# Если не хватит памяти — подними memory до "1gb" (+~$1.9/мес сверх $5).
+
+app = "melodycreate-bot"
+primary_region = "fra"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+  SONGBOT_DB_PATH = "/data/songbot.db"
+  SONGBOT_KEEPALIVE = "0"
+
+[mounts]
+  source = "songbot_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "15s"
+    timeout = "5s"
+    grace_period = "20s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

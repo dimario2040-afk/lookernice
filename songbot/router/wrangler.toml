@@ -1,0 +1,19 @@
+# Cloudflare Worker: песочница-роутер для SongBot (бесплатный план Cloudflare).
+# Деплой:  cd songbot/router  ->  npx wrangler deploy
+# Перед этим создай KV-неймспейс:  npx wrangler kv namespace create SONG_BOT_STATE
+# и вставь его id ниже вместо PASTE_KV_NAMESPACE_ID_HERE.
+
+name = "songbot-router"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+
+[vars]
+PRIMARY_URL = "https://melodycreate-bot.fly.dev"
+STANDBY_URL = "https://lookernice-songbot.onrender.com"
+
+[[kv_namespaces]]
+binding = "STATE"
+id = "PASTE_KV_NAMESPACE_ID_HERE"
+
+[triggers]
+crons = ["* * * * *"]

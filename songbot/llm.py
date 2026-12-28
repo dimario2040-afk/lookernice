@@ -1,0 +1,496 @@
+"""Генерация текста песни через бесплатный водопад OpenAI-совместимых LLM.
+
+Провайдеры те же, что у основного бота (Groq, Gemini, z.ai, OpenRouter,
+AIHubMix, DashScope). Если все молчат/упали — детерминированный шаблонный
+автор, чтобы бот всё равно ответил песней.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import random
+import re
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import aiohttp
+
+log = logging.getLogger("songbot.llm")
+
+PRESETS = (
+    "pop",
+    "rap",
+    "rock",
+    "metal",
+    "chanson",
+    "electronic",
+    "folk",
+    "disco",
+    "lofi",
+)
+
+GENRE_TO_PRESET = {
+    "auto": "",
+    "pop": "pop",
+    "rap": "rap",
+    "rock": "rock",
+    "metal": "metal",
+    "chanson": "chanson",
+    "electronic": "electronic",
+    "folk": "folk",
+    "disco": "disco",
+    "lofi": "lofi",
+}
+
+MOOD_RU = {
+    "auto": "на усмотрение автора",
+    "fun": "весёлое, яркое",
+    "sad": "грустное, меланхоличное",
+    "angry": "злое, агрессивное",
+    "epic": "эпичное, торжественное",
+    "absurd": "абсурдное, комичное, трешовое",
+}
+
+GENRE_RU = {
+    "auto": "на усмотрение автора",
+    "pop": "поп",
+    "rap": "рэп / хип-хоп",
+    "rock": "рок",
+    "metal": "метал",
+    "chanson": "шансон",
+    "electronic": "электроника / синтвейв",
+    "folk": "фолк",
+    "disco": "диско",
+    "lofi": "lo-fi",
+}
+
+VOCAL_RU = {
+    "auto": "на усмотрение автора",
+    "male": "мужской вокал",
+    "female": "женский вокал",
+    "instrumental": "инструментал без вокала",
+}
+
+_STYLE_TO_PRESET = (
+    ("рэп", "rap"), ("хип-хоп", "rap"), ("хип хоп", "rap"), ("rap", "rap"), ("trap", "rap"),
+    ("метал", "metal"), ("metal", "metal"), ("рок", "rock"), ("rock", "rock"), ("панк", "rock"),
+    ("шансон", "chanson"), ("chanson", "chanson"),
+    ("электрон", "electronic"), ("синт", "electronic"), ("techno", "electronic"),
+    ("house", "electronic"), ("electronic", "electronic"),
+    ("фолк", "folk"), ("folk", "folk"), ("кантри", "folk"), ("баллад", "folk"),
+    ("диско", "disco"), ("disco", "disco"), ("фанк", "disco"),
+    ("lo-fi", "lofi"), ("lo fi", "lofi"), ("lofi", "lofi"),
+    ("поп", "pop"), ("pop", "pop"),
+)
+
+_DISALLOWED = [
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"секс\w*\s+с\s+(малолет|несовершеннолет|детьми|реб[её]нком)",
+        r"child\s*(porn|sex)",
+        r"цп\s*\/?\s*педофил",
+        r"как\s+сделать\s+(бомб|взрывчатк)",
+        r"как\s+сделать\s+теракт",
+        r"инструкци\w*\s+по\s+изготовлению\s+(оружия|наркотик)",
+        r"призыв\w*\s+к\s+(убийству|терроризму|насилию)",
+        r"свергнуть\s+власть",
+        r"разж[её]г\w*\s+(межнац|межрелиг|розн)",
+    )
+]
+
+
+class PlanRefusal(Exception):
+    """Запрос отклонён (модерация/LLM отказался)."""
+
+
+@dataclass
+class SongPlan:
+    title: str
+    style: str
+    lyrics: str
+    preset: str
+    bpm: int
+    key: str
+    instrumental: bool
+    source: str = "llm"  # llm | fallback
+
+
+def is_disallowed(topic: str) -> str | None:
+    text = topic or ""
+    for rx in _DISALLOWED:
+        if rx.search(text):
+            return "Такие темы я не берусь сочинять. Попробуй другую."
+    return None
+
+
+# ------------------------------------------------------------------ провайдеры
+
+
+def _env(name: str, default: str = "") -> str:
+    return (os.getenv(name) or default).strip()
+
+
+def _targets() -> list[tuple[str, str, str]]:
+    """Список (label, base_url, model) в порядке приоритета."""
+    providers: list[tuple[str, str, str]] = [
+        (
+            "groq",
+            _env("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
+            "GROQ_API_KEY",
+            _env("SONGBOT_GROQ_MODELS") or _env("GROQ_MODELS") or "qwen/qwen3.8-27b",
+        ),
+        (
+            "gemini",
+            _env("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/"),
+            "GEMINI_API_KEY",
+            _env("SONGBOT_GEMINI_MODELS")
+            or _env("GEMINI_MODELS")
+            or "gemini-3.8-flash,gemini-flash-latest",
+        ),
+        (
+            "zhipu",
+            _env("MODEL_BASE_URL", "https://open.bigmodel.cn/api/paas/v4"),
+            "MODEL_API_KEY",
+            ",".join(
+                dict.fromkeys(
+                    [_env("MODEL_NAME", "glm-4.6-flash")]
+                    + [m.strip() for m in _env("MODEL_FALLBACKS").split(",") if m.strip()]
+                )
+            ),
+        ),
+        (
+            "openrouter",
+            _env("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+            "OPENROUTER_API_KEY",
+            _env("SONGBOT_OPENROUTER_MODELS")
+            or _env("OPENROUTER_MODELS")
+            or "google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free,thinkingmachines/inkling:free",
+        ),
+        (
+            "aihubmix",
+            _env("AIHUBMIX_BASE_URL", "https://aihubmix.com/v1"),
+            "AIHUBMIX_API_KEY",
+            _env("SONGBOT_AIHUBMIX_MODELS") or _env("AIHUBMIX_MODELS") or "gpt-4o-mini",
+        ),
+        (
+            "dashscope",
+            _env("DASHSCOPE_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            "DASHSCOPE_API_KEY",
+            _env("SONGBOT_DASHSCOPE_MODELS") or "qwen-plus,qwen-turbo",
+        ),
+    ]
+    out: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for label, base, key_env, models_csv in providers:
+        key = os.getenv(key_env, "").strip()
+        base = base.strip()
+        if not key or "://" not in base:
+            continue
+        for model in (m.strip() for m in models_csv.split(",")):
+            if not model or (label, model) in seen:
+                continue
+            seen.add((label, model))
+            out.append((label, base.rstrip("/"), model))
+    return out
+
+
+def _key_for(label: str) -> str:
+    mapping = {
+        "groq": "GROQ_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "zhipu": "MODEL_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+        "aihubmix": "AIHUBMIX_API_KEY",
+        "dashscope": "DASHSCOPE_API_KEY",
+    }
+    return os.getenv(mapping.get(label, ""), "").strip()
+
+
+_SYSTEM_PROMPT = """Ты — автор песен и музыкальный продюсер. По запросу пользователя придумай короткую законченную песню.
+
+Верни СТРОГО один JSON-объект без markdown-обёртки и без комментариев:
+{
+  "title": "название, до 60 символов",
+  "style": "описание звучания на английском для генератора музыки: жанр, настроение, темп, инструменты, тип вокала; до 180 символов; без имён реальных артистов",
+  "lyrics": "текст песни с тегами [Куплет 1], [Припев], [Куплет 2], [Припев], [Бридж]; 2 куплета по 4 строки, припев 4 строки, бридж 2 строки; язык — язык запроса (по умолчанию русский); до 1800 символов",
+  "preset": "один из: pop, rap, rock, metal, chanson, electronic, folk, disco, lofi",
+  "bpm": 110,
+  "key": "A minor",
+  "instrumental": false
+}
+
+Правила:
+- Текст должен быть смешным/цепляющим/уместным запросу, с конкретными деталями из запроса. Без воды и канцелярита.
+- Для instrumental=true сделай lyrics пустой строкой "", а style опиши как инструментальную композицию.
+- Стиль (style) пиши по-английски, даже если текст русский.
+- Не упоминай реальных людей в оскорбительном/клеветническом ключе; не копируй тексты существующих песен.
+- Если запрос запрещён (секс с несовершеннолетними, инструкции по оружию/взрывчатке/терроризму, призывы к насилию/ненависти), верни {"refusal": "короткая причина на русском"}.
+- Никаких пояснений вокруг JSON."""
+
+
+def _user_prompt(topic: str, mood: str, genre: str, vocal: str) -> str:
+    return (
+        f"Запрос: {topic}\n"
+        f"Настроение: {MOOD_RU.get(mood, mood or 'авто')}\n"
+        f"Жанр: {GENRE_RU.get(genre, genre or 'авто')}\n"
+        f"Вокал: {VOCAL_RU.get(vocal, vocal or 'авто')}\n"
+        "Придумай песню и верни JSON."
+    )
+
+
+def _extract_json(text: str) -> dict[str, Any] | None:
+    if not text:
+        return None
+    cleaned = text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except ValueError:
+        pass
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        chunk = cleaned[start : end + 1]
+        try:
+            obj = json.loads(chunk)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            # Иногда модель оставляет висячие запятые.
+            chunk2 = re.sub(r",\s*([}\]])", r"\1", chunk)
+            try:
+                obj = json.loads(chunk2)
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                return None
+    return None
+
+
+def _guess_preset(genre: str, style: str) -> str:
+    p = GENRE_TO_PRESET.get(genre or "auto", "")
+    if p:
+        return p
+    low = (style or "").lower()
+    for marker, preset in _STYLE_TO_PRESET:
+        if marker in low:
+            return preset
+    return "pop"
+
+
+def _coerce_plan(raw: dict[str, Any], topic: str, mood: str, genre: str, vocal: str) -> SongPlan | None:
+    if raw.get("refusal"):
+        raise PlanRefusal(str(raw["refusal"])[:300])
+    title = str(raw.get("title") or "").strip()
+    style = str(raw.get("style") or "").strip()
+    lyrics = str(raw.get("lyrics") or "").strip()
+    if not title or not style:
+        return None
+    raw_instr = raw.get("instrumental")
+    if isinstance(raw_instr, str):
+        raw_instr = raw_instr.strip().lower() in ("1", "true", "yes", "да")
+    instrumental = bool(raw_instr) or vocal == "instrumental"
+    if instrumental:
+        lyrics = lyrics if lyrics and lyrics != '""' else ""
+    if not instrumental and len(lyrics) < 20:
+        return None
+    title = title[:80]
+    style = style[:200]
+    lyrics = lyrics[:4000]
+    try:
+        bpm = int(float(raw.get("bpm", 110)))
+    except (TypeError, ValueError):
+        bpm = 110
+    bpm = max(60, min(190, bpm))
+    key = str(raw.get("key") or "").strip()[:20] or "A minor"
+    preset = str(raw.get("preset") or "").strip().lower()
+    if preset not in PRESETS:
+        preset = _guess_preset(genre, style)
+    return SongPlan(
+        title=title,
+        style=style,
+        lyrics=lyrics,
+        preset=preset,
+        bpm=bpm,
+        key=key,
+        instrumental=instrumental,
+        source="llm",
+    )
+
+
+async def _call_target(
+    session: aiohttp.ClientSession,
+    label: str,
+    base: str,
+    model: str,
+    messages: list[dict[str, str]],
+    timeout: float,
+) -> dict[str, Any] | None:
+    key = _key_for(label)
+    if not key:
+        return None
+    url = f"{base}/chat/completions"
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.9,
+        "max_tokens": 1200,
+        "stream": False,
+    }
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://github.com/",
+        "X-Title": "SongBot",
+    }
+    try:
+        async with session.post(
+            url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)
+        ) as resp:
+            if resp.status != 200:
+                body = (await resp.text())[:300]
+                log.info("LLM %s/%s -> HTTP %s: %s", label, model, resp.status, body.replace("\n", " "))
+                return None
+            data = await resp.json(content_type=None)
+    except Exception as exc:  # noqa: BLE001
+        log.info("LLM %s/%s ошибка: %s", label, model, exc)
+        return None
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        log.info("LLM %s/%s: неожиданный ответ", label, model)
+        return None
+    if isinstance(content, list):
+        # Некоторые провайдеры отдают content частями.
+        content = "".join(
+            str(part.get("text", "")) for part in content if isinstance(part, dict)
+        )
+    return _extract_json(str(content or ""))
+
+
+async def generate_plan(topic: str, mood: str, genre: str, vocal: str) -> SongPlan:
+    """Генерирует план песни. Бросает PlanRefusal на запрещённый запрос."""
+    refusal = is_disallowed(topic)
+    if refusal:
+        raise PlanRefusal(refusal)
+
+    targets = _targets()
+    if targets:
+        deadline = time.monotonic() + max(5.0, float(os.getenv("SONGBOT_LLM_DEADLINE", "45")))
+        timeout = max(3.0, float(os.getenv("SONGBOT_LLM_TIMEOUT", "15")))
+        messages = [
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user", "content": _user_prompt(topic, mood, genre, vocal)},
+        ]
+        async with aiohttp.ClientSession() as session:
+            for label, base, model in targets:
+                left = deadline - time.monotonic()
+                if left < 2.0:
+                    break
+                raw = await _call_target(
+                    session, label, base, model, messages, min(timeout, left)
+                )
+                if raw is None:
+                    continue
+                try:
+                    plan = _coerce_plan(raw, topic, mood, genre, vocal)
+                except PlanRefusal:
+                    raise
+                if plan is not None:
+                    plan.source = f"llm:{label}/{model}"
+                    log.info("Текст песни: %s (%s)", plan.source, plan.title)
+                    return plan
+        log.warning("Все LLM недоступны — падаю на шаблонного автора")
+
+    return fallback_plan(topic, mood, genre, vocal)
+
+
+# --------------------------------------------------------------- шаблонный автор
+
+
+def _clean_topic(topic: str) -> str:
+    t = re.sub(r"\s+", " ", (topic or "").strip())
+    t = t[:120].rstrip(" .,!?:;-")
+    return t or "эту жизнь"
+
+
+def fallback_plan(topic: str, mood: str, genre: str, vocal: str) -> SongPlan:
+    t = _clean_topic(topic)
+    rng = random.Random(hash(t) & 0xFFFFFFFF)
+    titles = [
+        f"Песня про {t}",
+        f"{t.capitalize()}",
+        f"История про {t}",
+        f"Всё про {t}",
+    ]
+    title = rng.choice(titles)[:80]
+    preset = GENRE_TO_PRESET.get(genre or "auto", "") or "pop"
+    mood_style = {
+        "fun": "cheerful upbeat",
+        "sad": "melancholic emotional",
+        "angry": "aggressive angry",
+        "epic": "epic cinematic",
+        "absurd": "absurd comedic meme",
+        "auto": "catchy",
+    }.get(mood or "auto", "catchy")
+    vocal_en = {
+        "male": "male vocals",
+        "female": "female vocals",
+        "instrumental": "instrumental, no vocals",
+        "auto": "vocals",
+    }.get(vocal or "auto", "vocals")
+    style = f"{preset} song, {mood_style}, {vocal_en}, russian lyrics"
+    style = style[:200]
+    instrumental = vocal == "instrumental"
+    bpm = {"rap": 140, "metal": 150, "rock": 130, "electronic": 120, "disco": 122,
+           "chanson": 100, "folk": 96, "lofi": 80, "pop": 112}.get(preset, 112)
+    key = "A minor" if (mood or "") in ("sad", "angry", "epic", "") else "C major"
+    if instrumental:
+        lyrics = ""
+    else:
+        hook = t.upper() if len(t) <= 28 else t
+        lyrics = (
+            "[Куплет 1]\n"
+            f"Начинается всё с простого: {t},\n"
+            "И уже не свернуть с пути,\n"
+            "Кто-то верит, кто-то смеётся,\n"
+            "А попробуй-ка не уйти.\n\n"
+            "[Припев]\n"
+            f"{hook},\n"
+            "Это громче, чем слова,\n"
+            f"{hook},\n"
+            "И кружится голова.\n\n"
+            "[Куплет 2]\n"
+            "День закончится, как обычно,\n"
+            "Но останется этот след,\n"
+            "И над городом, как в открытке,\n"
+            "Загорится неоном свет.\n\n"
+            "[Припев]\n"
+            f"{hook},\n"
+            "Это громче, чем слова,\n"
+            f"{hook},\n"
+            "И кружится голова.\n\n"
+            "[Бридж]\n"
+            "Пусть всё будет, как будет,\n"
+            "А мы споём ещё раз.\n"
+        )
+    return SongPlan(
+        title=title,
+        style=style,
+        lyrics=lyrics,
+        preset=preset,
+        bpm=bpm,
+        key=key,
+        instrumental=instrumental,
+        source="fallback",
+    )
+
+
+def targets_summary() -> list[str]:
+    return [f"{label}/{model}" for label, _base, model in _targets()]
