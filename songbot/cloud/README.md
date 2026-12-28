@@ -1,15 +1,20 @@
-# ACE-Step 1.5 на Modal (serverless GPU, scale-to-zero)
+# ACE-Step 1.5 на Modal (serverless CPU, scale-to-zero, $0 без карты)
 
-Деплой ACE-Step 1.5 как serverless GPU-приложения на [Modal](https://modal.com)
+Деплой ACE-Step 1.5 как serverless-приложения на [Modal](https://modal.com)
 (тариф Starter: $30/мес бесплатных compute-кредитов, бюджет 0).
 
 - `ace_modal.py` — приложение Modal `songbot-ace` с функциями `download_models` и `api`.
-- GPU: **L4 24 ГБ** ($0.000206/с ≈ $0.74/ч), `max_containers=1`, `min_containers=0`,
-  `scaledown_window=120` (контейнер засыпает через 2 минуты простоя).
+- **CPU-режим** 16 ядер / 32 ГБ RAM (~$1/ч из $30 бесплатных кредитов):
+  Modal без привязанной карты **не разрешает GPU** (`Please add a payment method
+  to use L4/T4 GPU functions`), а CPU-функции работают без карты. `max_containers=1`,
+  `min_containers=0`, `scaledown_window=120` (контейнер засыпает через 2 минуты простоя).
+  ACE-Step 1.5 в DiT-only режиме (`ACESTEP_INIT_LLM=false`, турбо 2B) генерит
+  60-секундную песню ~3–4.5 минуты; при желании и наличии карты можно вернуть `gpu="L4"`.
 - Модели лежат в Modal Volume `songbot-ace-models` (монтируется в `/models`),
   внутри контейнера `/opt/ace/checkpoints` — симлинк на `/models`.
 - API-сервер: официальный `python -m acestep.api_server` на `0.0.0.0:8001`.
-  Модели: DiT `acestep-v15-turbo`, LM `acestep-5Hz-lm-0.6B` (backend `pt`).
+  Модели: DiT `acestep-v15-turbo` (LM `acestep-5Hz-lm-0.6B` лежит на Volume, но
+  в CPU-режиме отключён — метаданные передаёт наш LLM-планнер).
 
 ## 0. Подготовка (один раз)
 

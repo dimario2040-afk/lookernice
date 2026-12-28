@@ -3,8 +3,9 @@
 Файл содержит две функции Modal:
 - ``download_models`` — одноразово скачивает веса ACE-Step 1.5 в Volume
   ``songbot-ace-models`` (запуск: ``modal run songbot/cloud/ace_modal.py::download_models``).
-- ``api`` — поднимает официальный HTTP API ACE-Step на GPU L4 и отдаёт его
-  через ``@modal.web_server`` (запуск: ``modal deploy songbot/cloud/ace_modal.py``).
+- ``api`` — поднимает официальный HTTP API ACE-Step на 16 CPU-ядрах (32 ГБ RAM)
+  и отдаёт его через ``@modal.web_server`` (запуск: ``modal deploy songbot/cloud/ace_modal.py``).
+  GPU без привязанной карты Modal запрещает, а CPU-функции покрываются $30/мес кредитов.
 
 Особенности интеграции с ACE-Step 1.5 (проверено по исходникам upstream):
 - ``acestep/model_downloader.py`` умеет скачивать в произвольный каталог
@@ -21,7 +22,8 @@
   ``POST /release_task``, поэтому uvicorn открывает порт быстро и укладывается
   в ``startup_timeout`` веб-сервера.
 
-Стоимость: GPU L4 — $0.000206/с (~$0.74/ч), scale-to-zero, без idle-GPU.
+Стоимость: CPU 16 ядер + 32 ГБ RAM ≈ $1/ч из $30/мес бесплатных кредитов,
+scale-to-zero (scale-to-zero: $0 в простое). 60-секундная песня ~3–4.5 мин.
 """
 from __future__ import annotations
 
