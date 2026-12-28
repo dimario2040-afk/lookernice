@@ -23,3 +23,5 @@ venv/
 *.zip
 *.7z
 *.db
+
+songbot/test_output/

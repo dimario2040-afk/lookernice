@@ -218,6 +218,8 @@ def api() -> None:
     print(f"[api] запуск: {' '.join(cmd)} (cwd={ACE_DIR})", flush=True)
 
     # stdout/stderr не перехватываем: логи уходят в лог контейнера Modal.
-    proc = subprocess.Popen(cmd, cwd=ACE_DIR)
-    returncode = proc.wait()
-    raise RuntimeError(f"ACE-Step API server завершился с кодом {returncode}")
+    # ВАЖНО: НЕ ждём proc.wait() — для @modal.web_server функция должна
+    # запустить сервер и вернуться, тогда Modal ждёт открытия порта 8001 и
+    # проксирует в него запросы. Если ждать здесь, контейнер навсегда
+    # останется в Pending и HTTP-запросы будут висеть.
+    subprocess.Popen(cmd, cwd=ACE_DIR)
