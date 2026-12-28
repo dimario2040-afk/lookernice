@@ -1,0 +1,130 @@
+# ACE-Step 1.5 на Modal (serverless GPU, scale-to-zero)
+
+Деплой ACE-Step 1.5 как serverless GPU-приложения на [Modal](https://modal.com)
+(тариф Starter: $30/мес бесплатных compute-кредитов, бюджет 0).
+
+- `ace_modal.py` — приложение Modal `songbot-ace` с функциями `download_models` и `api`.
+- GPU: **L4 24 ГБ** ($0.000206/с ≈ $0.74/ч), `max_containers=1`, `min_containers=0`,
+  `scaledown_window=120` (контейнер засыпает через 2 минуты простоя).
+- Модели лежат в Modal Volume `songbot-ace-models` (монтируется в `/models`),
+  внутри контейнера `/opt/ace/checkpoints` — симлинк на `/models`.
+- API-сервер: официальный `python -m acestep.api_server` на `0.0.0.0:8001`.
+  Модели: DiT `acestep-v15-turbo`, LM `acestep-5Hz-lm-0.6B` (backend `pt`).
+
+## 0. Подготовка (один раз)
+
+1. Аккаунт Modal (Starter) и авторизация CLI:
+
+   ```powershell
+   uv tool install modal   # или: pip install modal
+   modal setup             # откроет браузер для входа
+   ```
+
+2. Создайте секрет с API-ключом (он попадёт в контейнер как `ACESTEP_API_KEY`,
+   `api_server` сам включит Bearer-аутентификацию):
+
+   ```powershell
+   modal secret create songbot-ace ACESTEP_API_KEY=<ваш-секретный-ключ>
+   ```
+
+   Ключ лучше сгенерировать длинным случайным (например, `openssl rand -hex 32`).
+
+## 1. Скачать модели в Volume (один раз)
+
+```powershell
+modal run songbot/cloud/ace_modal.py::download_models
+```
+
+- Качает ~11.5 ГБ в Volume `songbot-ace-models` (`/models`): main-репозиторий
+  `ACE-Step/Ace-Step1.5` (turbo DiT, VAE, Qwen3-Embedding-0.6B, LM 1.7B)
+  + `acestep-5Hz-lm-0.6B`. Занимает ~10–30 минут, таймаут функции 2 часа.
+- Повторный запуск безопасен: существующие модели пропускаются.
+- Первая сборка образа (git clone + `uv sync` с torch cu128) занимает
+  несколько минут и кешируется Modal.
+
+## 2. Задеплоить API
+
+```powershell
+modal deploy songbot/cloud/ace_modal.py
+```
+
+В выводе будет URL эндпоинта вида:
+
+```text
+https://<workspace>--songbot-ace-api.modal.run
+```
+
+(`<workspace>` — имя вашего workspace в Modal; точный URL всегда печатает
+`modal deploy`, также он виден в дашборде Modal.)
+
+## 3. Проверка
+
+```powershell
+curl.exe -H "Authorization: Bearer <ваш-секретный-ключ>" https://<workspace>--songbot-ace-api.modal.run/health
+```
+
+Ожидаемый ответ — JSON-обёртка вида
+`{"data": {"status": "ok", "service": "ACE-Step API", "models_initialized": false, ...}, "code": 200, "error": null, ...}`.
+
+Примечания:
+- `/health` в ACE-Step 1.5 публичный (ключ не обязателен), но с заголовком
+  `Authorization: Bearer <key>` тоже работает.
+- `models_initialized: false` до первого запроса — это нормально:
+  `ACESTEP_NO_INIT=true` (ленивая загрузка), модели грузятся при первом
+  `POST /release_task`, поэтому первый запрос после холодного старта дольше.
+
+Пример генерации (асинхронный API: `release_task` → polling `query_result` → аудио):
+
+```powershell
+curl.exe -X POST https://<workspace>--songbot-ace-api.modal.run/release_task ^
+  -H "Authorization: Bearer <key>" ^
+  -H "Content-Type: application/json" ^
+  -d "{\"prompt\": \"upbeat pop song\", \"lyrics\": \"\", \"thinking\": false}"
+# -> data.task_id
+
+curl.exe -X POST https://<workspace>--songbot-ace-api.modal.run/query_result ^
+  -H "Authorization: Bearer <key>" ^
+  -H "Content-Type: application/json" ^
+  -d "{\"task_id_list\": [\"<task_id>\"]}"
+# status: 0 = в очереди/в работе, 1 = готово (в результате ссылки /v1/audio?path=...), 2 = ошибка
+```
+
+## Переменные окружения
+
+| Переменная | Значение | Где задаётся |
+|---|---|---|
+| `ACESTEP_API_KEY` | ваш ключ | Modal Secret `songbot-ace` |
+| `ACESTEP_API_HOST` | `0.0.0.0` | `API_ENV` + флаг `--host 0.0.0.0` |
+| `ACESTEP_API_PORT` | `8001` | `API_ENV` + флаг `--port 8001` |
+| `ACESTEP_CONFIG_PATH` | `acestep-v15-turbo` | `API_ENV` |
+| `ACESTEP_LM_MODEL_PATH` | `acestep-5Hz-lm-0.6B` | `API_ENV` |
+| `ACESTEP_LM_BACKEND` | `pt` | `API_ENV` |
+| `ACESTEP_INIT_LLM` | `true` | `API_ENV` |
+| `ACESTEP_OFFLOAD_TO_CPU` | `true` | `API_ENV` |
+| `ACESTEP_NO_INIT` | `true` (ленивая загрузка) | `API_ENV` |
+| `ACESTEP_CHECKPOINTS_DIR` | `/models` | образ + `API_ENV` |
+| `ACESTEP_PROJECT_ROOT` | `/opt/ace` | образ + `API_ENV` |
+
+- `ACESTEP_OFFLOAD_TO_CPU=true` — безопасный дефолт; на L4 24 ГБ все модели
+  помещаются и без оффлоада, поэтому для ускорения генерации и снижения
+  расхода RAM/CPU можно поменять на `"false"` в `API_ENV` (и передеплоить).
+- `ACESTEP_NO_INIT=false` включает загрузку моделей на старте контейнера
+  (тогда стоит увеличить `startup_timeout` у `@modal.web_server`).
+- `ACESTEP_LM_BACKEND=pt` выбран вместо `vllm`, чтобы не тянуть nano-vllm и
+  не ловить проблемы сборки/памяти на serverless L4.
+
+## Кредиты $30/мес и экономия
+
+- L4: $0.000206/с ≈ $0.74/ч; плюс небольшая плата за CPU/RAM контейнера.
+  $30/мес хватает примерно на **28–40 GPU-часов** генерации в месяц.
+- Простой бесплатен: `min_containers=0` и `scaledown_window=120` — после
+  2 минут без запросов контейнер останавливается (scale-to-zero).
+  Каждый холодный старт + хвост 120 с тарифицируются, поэтому при редких
+  запросах `scaledown_window` можно уменьшить (например, до 30–60 с).
+- `max_containers=1` не даёт Modal поднять второй GPU-контейнер и жечь кредиты;
+  запросы при занятом контейнере ждут в очереди.
+- Не ставьте `min_containers>0` — это оплата простоя GPU 24/7.
+- Хранилище Volume ~11.5 ГБ тарифицируется отдельно ($0.09/GiB/мес, в Starter
+  включён бесплатный объём 1 ТиБ/мес — фактически $0).
+- Расход и лимиты видны в дашборде Modal (Usage / Apps); логи контейнера —
+  там же (в Starter хранятся 1 день). Остановить приложение можно в дашборде.

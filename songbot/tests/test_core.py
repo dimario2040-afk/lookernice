@@ -313,11 +313,16 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         await db.init_db(config.DB_PATH)
         self.old_cookie = config.SUNO_COOKIE
         config.SUNO_COOKIE = ""
+        self.old_ace_url = getattr(config, "ACESTEP_API_URL", "")
+        config.ACESTEP_API_URL = ""
+        pipeline.reset_cooldowns()
 
     async def asyncTearDown(self) -> None:
         await db.close_db()
         config.DB_PATH = self.old_db
         config.SUNO_COOKIE = self.old_cookie
+        config.ACESTEP_API_URL = self.old_ace_url
+        pipeline.reset_cooldowns()
         self.tmp.cleanup()
 
     async def test_waterfall_falls_back_to_local(self) -> None:

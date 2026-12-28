@@ -78,6 +78,8 @@ GENRES = [
     ("folk", "🪕 Фолк"),
     ("disco", "🕺 Диско"),
     ("lofi", "🌙 Lo-fi"),
+    ("industrial", "🤘 Индастриал-метал"),
+    ("chansonpop", "🪗 Поп-шансон"),
     ("auto", "🎲 Авто"),
 ]
 VOCALS = [
@@ -91,6 +93,7 @@ MOOD_LABEL = dict(MOODS)
 GENRE_LABEL = dict(GENRES)
 VOCAL_LABEL = dict(VOCALS)
 PROVIDER_LABEL = {
+    "ace-step": "ACE-Step 1.5 (своё суно)",
     "suno": "Suno",
     "hf-musicgen": "HF MusicGen",
     "local-synth": "локальный синтез (демо)",

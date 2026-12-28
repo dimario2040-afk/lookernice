@@ -38,7 +38,9 @@ GENRE_TO_PRESET = {
     "rap": "rap",
     "rock": "rock",
     "metal": "metal",
+    "industrial": "metal",
     "chanson": "chanson",
+    "chansonpop": "chanson",
     "electronic": "electronic",
     "folk": "folk",
     "disco": "disco",
@@ -60,7 +62,9 @@ GENRE_RU = {
     "rap": "рэп / хип-хоп",
     "rock": "рок",
     "metal": "метал",
+    "industrial": "индастриал-метал (в духе Рамштайна: маршевый ритм, тяжёлые гитары, тёмная электроника, низкий драматичный вокал)",
     "chanson": "шансон",
+    "chansonpop": "поп-шансон / эстрада (в духе Верки Сердючки: яркая эстрада, гармошка, синты, игривый артистичный вокал)",
     "electronic": "электроника / синтвейв",
     "folk": "фолк",
     "disco": "диско",
@@ -76,7 +80,9 @@ VOCAL_RU = {
 
 _STYLE_TO_PRESET = (
     ("рэп", "rap"), ("хип-хоп", "rap"), ("хип хоп", "rap"), ("rap", "rap"), ("trap", "rap"),
+    ("рамштайн", "metal"), ("rammstein", "metal"), ("индастриал", "metal"), ("industrial", "metal"),
     ("метал", "metal"), ("metal", "metal"), ("рок", "rock"), ("rock", "rock"), ("панк", "rock"),
+    ("сердючк", "chanson"), ("serduchka", "chanson"), ("поп-шансон", "chanson"), ("гоп-поп", "chanson"),
     ("шансон", "chanson"), ("chanson", "chanson"),
     ("электрон", "electronic"), ("синт", "electronic"), ("techno", "electronic"),
     ("house", "electronic"), ("electronic", "electronic"),
@@ -116,6 +122,11 @@ class SongPlan:
     key: str
     instrumental: bool
     source: str = "llm"  # llm | fallback
+    # Доп. поля для ACE-Step 1.5 («своё суно»); со старыми провайдерами совместимы.
+    ace_caption: str = ""   # англ. описание звучания (жанр/инструменты/тембр/продакшн)
+    language: str = "ru"    # ISO-код языка вокала
+    duration: float = 0.0   # целевая длительность, сек (0 = авто)
+    style_key: str = ""     # rammstein | serdyuchka | pop | rap | ...
 
 
 def is_disallowed(topic: str) -> str | None:
@@ -217,6 +228,10 @@ _SYSTEM_PROMPT = """Ты — автор песен и музыкальный п�
   "style": "описание звучания на английском для генератора музыки: жанр, настроение, темп, инструменты, тип вокала; до 180 символов; без имён реальных артистов",
   "lyrics": "текст песни с тегами [Куплет 1], [Припев], [Куплет 2], [Припев], [Бридж]; 2 куплета по 4 строки, припев 4 строки, бридж 2 строки; язык — язык запроса (по умолчанию русский); до 1800 символов",
   "preset": "один из: pop, rap, rock, metal, chanson, electronic, folk, disco, lofi",
+  "style_key": "один из: rammstein, serdyuchka, pop, rap, rock, metal, chanson, electronic, folk, disco, lofi",
+  "ace_caption": "детальное описание звучания на английском для ACE-Step 1.5: жанр, инструменты, тембр и манера вокала, характер ритма, эпоха/продакшн; 25-45 слов; без имён реальных артистов",
+  "language": "ISO-код языка вокала: ru, en, de, ...",
+  "duration": 120,
   "bpm": 110,
   "key": "A minor",
   "instrumental": false
@@ -226,17 +241,28 @@ _SYSTEM_PROMPT = """Ты — автор песен и музыкальный п�
 - Текст должен быть смешным/цепляющим/уместным запросу, с конкретными деталями из запроса. Без воды и канцелярита.
 - Для instrumental=true сделай lyrics пустой строкой "", а style опиши как инструментальную композицию.
 - Стиль (style) пиши по-английски, даже если текст русский.
+- Если в запросе просят «как Рамштайн / индастриал» — style_key=rammstein, тяжёлый маршевый индастриал-метал, низкий драматичный мужской вокал; если «как Сердючка / поп-шансон / весёлая эстрада» — style_key=serdyuchka, яркая эстрада с гармошкой и синтами, игривый артистичный вокал. В ace_caption описывай инструменты, тембр и продакшн, НЕ имена артистов.
+- language — язык текста песни; duration — реалистичная длительность в секундах (30–240), обычно 90–150.
 - Не упоминай реальных людей в оскорбительном/клеветническом ключе; не копируй тексты существующих песен.
 - Если запрос запрещён (секс с несовершеннолетними, инструкции по оружию/взрывчатке/терроризму, призывы к насилию/ненависти), верни {"refusal": "короткая причина на русском"}.
 - Никаких пояснений вокруг JSON."""
 
 
 def _user_prompt(topic: str, mood: str, genre: str, vocal: str) -> str:
+    hint = ""
+    try:
+        from . import styles as _styles
+
+        hint = _styles.style_hint_for_llm(genre, topic)
+    except Exception:  # noqa: BLE001
+        hint = ""
+    extra = f"Подсказка по стилю: {hint}\n" if hint else ""
     return (
         f"Запрос: {topic}\n"
         f"Настроение: {MOOD_RU.get(mood, mood or 'авто')}\n"
         f"Жанр: {GENRE_RU.get(genre, genre or 'авто')}\n"
         f"Вокал: {VOCAL_RU.get(vocal, vocal or 'авто')}\n"
+        f"{extra}"
         "Придумай песню и верни JSON."
     )
 
@@ -284,6 +310,27 @@ def _guess_preset(genre: str, style: str) -> str:
     return "pop"
 
 
+def _contains_cyrillic(text: str) -> bool:
+    return bool(re.search(r"[а-яё]", text or "", re.IGNORECASE))
+
+
+def _coerce_language(raw: Any, lyrics: str, topic: str) -> str:
+    lang = str(raw or "").strip().lower().replace("_", "-")
+    if re.fullmatch(r"[a-z]{2}", lang):
+        return lang
+    if _contains_cyrillic(lyrics) or _contains_cyrillic(topic):
+        return "ru"
+    return "en"
+
+
+def _estimate_duration(lyrics: str, instrumental: bool) -> float:
+    """Грубая оценка длительности по числу слов (русский вокал ~1.6 слов/сек)."""
+    words = len(re.findall(r"\S+", lyrics or ""))
+    if instrumental or words == 0:
+        return 45.0
+    return float(max(35, min(240, round(20 + words / 1.6))))
+
+
 def _coerce_plan(raw: dict[str, Any], topic: str, mood: str, genre: str, vocal: str) -> SongPlan | None:
     if raw.get("refusal"):
         raise PlanRefusal(str(raw["refusal"])[:300])
@@ -312,6 +359,48 @@ def _coerce_plan(raw: dict[str, Any], topic: str, mood: str, genre: str, vocal: 
     preset = str(raw.get("preset") or "").strip().lower()
     if preset not in PRESETS:
         preset = _guess_preset(genre, style)
+
+    style_key = ""
+    ace_caption = ""
+    try:
+        from . import styles as _styles
+    except Exception:  # noqa: BLE001
+        _styles = None
+
+    if _styles is not None:
+        style_key = _styles.detect_style(
+            topic=topic,
+            genre=genre,
+            mood=mood,
+            vocal=vocal,
+            llm_style=str(raw.get("style_key") or ""),
+        )
+    language = _coerce_language(raw.get("language"), lyrics, topic)
+    try:
+        dur = float(raw.get("duration") or 0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if dur <= 0:
+        dur = _estimate_duration(lyrics, instrumental)
+    duration = float(max(15.0, min(300.0, dur)))
+
+    raw_caption = str(raw.get("ace_caption") or "").strip()
+    if raw_caption:
+        ace_caption = (
+            _styles.clamp_caption(raw_caption) if _styles is not None else raw_caption[:500]
+        )
+    elif _styles is not None:
+        ace_caption = _styles.build_ace_caption(
+            style_key=style_key or "pop",
+            mood=mood,
+            vocal=vocal,
+            language=language,
+            extra=style,
+            bpm=bpm,
+        )
+    else:
+        ace_caption = style[:500]
+
     return SongPlan(
         title=title,
         style=style,
@@ -321,6 +410,10 @@ def _coerce_plan(raw: dict[str, Any], topic: str, mood: str, genre: str, vocal: 
         key=key,
         instrumental=instrumental,
         source="llm",
+        ace_caption=ace_caption,
+        language=language,
+        duration=duration,
+        style_key=style_key,
     )
 
 
@@ -480,6 +573,25 @@ def fallback_plan(topic: str, mood: str, genre: str, vocal: str) -> SongPlan:
             "Пусть всё будет, как будет,\n"
             "А мы споём ещё раз.\n"
         )
+    language = "ru" if _contains_cyrillic(lyrics) or _contains_cyrillic(topic) else "en"
+    style_key = ""
+    ace_caption = style
+    try:
+        from . import styles as _styles
+
+        style_key = _styles.detect_style(
+            topic=topic, genre=genre, mood=mood, vocal=vocal
+        )
+        ace_caption = _styles.build_ace_caption(
+            style_key=style_key or "pop",
+            mood=mood,
+            vocal=vocal,
+            language=language,
+            extra=style,
+            bpm=bpm,
+        )
+    except Exception:  # noqa: BLE001
+        pass
     return SongPlan(
         title=title,
         style=style,
@@ -489,6 +601,10 @@ def fallback_plan(topic: str, mood: str, genre: str, vocal: str) -> SongPlan:
         key=key,
         instrumental=instrumental,
         source="fallback",
+        ace_caption=ace_caption,
+        language=language,
+        duration=_estimate_duration(lyrics, instrumental),
+        style_key=style_key,
     )
 
 

@@ -8,9 +8,15 @@
 
 ## Как получается звук (водопад)
 
-1. **Suno** (неофициальный web API, пул cookie) — единственный уровень, который реально
-   поёт текст. Если пул пуст или Suno требует капчу/кончились кредиты — уровень
-   пропускается, аккаунт уходит в cooldown.
+0. **ACE-Step 1.5** («своё суно», облачный Modal serverless GPU или локальный
+   REST API) — основной вокальный уровень: русский вокал, сложные стили
+   (индастриал-метал в духе Рамштайна, поп-шансон в духе Сердючки и др. —
+   см. `songbot/styles.py`). Включается переменной `ACESTEP_API_URL`
+   (например, HTTPS-эндпоинт Modal). Бесплатно в пределах $30/мес кредитов
+   Modal Starter; при недоступности уходит в cooldown и пропускается.
+1. **Suno** (неофициальный web API, пул cookie) — фолбэк, если ACE-Step не
+   настроен/упал. Если пул пуст или Suno требует капчу/кончились кредиты —
+   уровень пропускается, аккаунт уходит в cooldown.
 2. **Hugging Face MusicGen** (если задан `HF_TOKEN`) — бесплатный облачный
    инструментал по описанию стиля.
 3. **Локальный синтезатор** (чистый numpy, всегда работает, 1–6 секунд на CPU) —
@@ -137,6 +143,30 @@ npx wrangler deploy
 4. Чтобы GitHub-failover не конфликтовал с роутером, задай в GitHub vars
    `SONGBOT_WEBHOOK_URL` тем же URL — workflow увидит его и пропустит переключение.
 
+## Своё суно: ACE-Step 1.5 в облаке Modal (бюджет 0 ₽)
+
+Полностью серверная генерация с вокалом — ПК может быть выключен.
+
+1. Зарегистрируйся на modal.com (Starter: $30 compute-кредитов каждый месяц,
+   карта не нужна) и один раз войди: `modal token new` (или
+   `uv tool install modal`, затем `modal token new`).
+2. Из корня репозитория:
+   ```powershell
+   python songbot/scripts/orchestrate.py --all
+   ```
+   Скрипт сам: создаст секрет `songbot-ace` (случайный `ACESTEP_API_KEY`),
+   скачает веса ACE-Step 1.5 (2B turbo + LM 0.6B) на Modal Volume, задеплоит
+   `songbot/cloud/ace_modal.py` (L4, scale-to-zero, `max_containers=1`),
+   пропишет `ACESTEP_API_URL` / `ACESTEP_API_KEY` в Render и запустит деплой
+   бота, затем проверит `/healthz`.
+3. Отдельные шаги: `--modal-download`, `--modal-deploy`, `--render-push`,
+   `--check`.
+
+Стили: `songbot/styles.py` — 11 пресетов, включая `rammstein` (индастриал-метал:
+маршевый ритм, тяжёлые гитары, тёмная электроника, низкий драматичный вокал) и
+`serdyuchka` (поп-шансон/эстрада: гармошка, синты, игривый артистичный вокал).
+В форме `/song` это кнопки «🤘 Индастриал-метал» и «🪗 Поп-шансон».
+
 ## Переменные окружения
 
 | Переменная | По умолчанию | Назначение |
@@ -159,6 +189,12 @@ npx wrangler deploy
 | `SUNO_WAIT_SECONDS` / `SUNO_POLL_SECONDS` | `180` / `12` | ожидание и период опроса Suno |
 | `TWOCAPTCHA_KEY` / `RUCAPTCHA_KEY` | — | решение hCaptcha (платно, необязательно) |
 | `SUNO_HCAPTCHA_SITEKEY` | — | если автоопределение sitekey не сработает |
+| `ACESTEP_API_URL` | — | HTTPS-эндпоинт ACE-Step 1.5 (Modal) или `http://127.0.0.1:8001`; пусто = уровень выключен |
+| `ACESTEP_API_KEY` | — | Bearer-ключ ACE-Step API (секрет `songbot-ace` в Modal) |
+| `ACESTEP_MODEL` | `acestep-v15-turbo` | DiT-модель ACE-Step |
+| `ACESTEP_ENABLED` / `ACESTEP_COOLDOWN` | `1` / `120` | вкл/выкл и cooldown после ошибки (сек) |
+| `ACESTEP_TIMEOUT` / `ACESTEP_POLL_SECONDS` | `300` / `5` | ожидание и период опроса задачи |
+| `ACESTEP_BATCH_SIZE` / `ACESTEP_THINKING` / `ACESTEP_STEPS` | `1` / `0` / `8` | параметры генерации |
 | `HF_TOKEN` | — | бесплатный токен Hugging Face для MusicGen |
 | `HF_MUSIC_MODELS` / `HF_TIMEOUT` | `facebook/musicgen-small,facebook/musicgen-medium` / `150` | HF MusicGen |
 | `GROQ_API_KEY`, `GEMINI_API_KEY`, `MODEL_API_KEY`, `AIHUBMIX_API_KEY`, `DASHSCOPE_API_KEY`, `OPENROUTER_API_KEY` | — | ключи LLM (общие с MOG) |

@@ -109,6 +109,20 @@ HF_MUSIC_MODELS = [
 ]
 HF_TIMEOUT = _float("HF_TIMEOUT", 150.0)
 
+# --- ACE-Step 1.5 (своё суно: облачный Modal / локальный REST API) -----------
+# Включается, если задан ACESTEP_API_URL (например, HTTPS-эндпоинт Modal или
+# http://127.0.0.1:8001). Без URL уровень пропускается.
+ACESTEP_ENABLED = _env("ACESTEP_ENABLED", "1").lower() in ("1", "true", "yes", "on")
+ACESTEP_API_URL = _env("ACESTEP_API_URL").rstrip("/")
+ACESTEP_API_KEY = _env("ACESTEP_API_KEY")
+ACESTEP_MODEL = _env("ACESTEP_MODEL", "acestep-v15-turbo")
+ACESTEP_TIMEOUT = _float("ACESTEP_TIMEOUT", 1200.0)
+ACESTEP_POLL_SECONDS = _float("ACESTEP_POLL_SECONDS", 5.0)
+ACESTEP_BATCH_SIZE = max(1, _int("ACESTEP_BATCH_SIZE", 1))
+ACESTEP_THINKING = _env("ACESTEP_THINKING", "0").lower() in ("1", "true", "yes", "on")
+ACESTEP_STEPS = max(1, _int("ACESTEP_STEPS", 8))
+ACESTEP_COOLDOWN = max(5, _int("ACESTEP_COOLDOWN", 120))
+
 # --- LLM для текста песни ---------------------------------------------------
 # Порядок: Groq → Gemini → z.ai → OpenRouter → AIHubMix → DashScope.
 # Ключи те же, что у основного бота (см. корневой .env.example).

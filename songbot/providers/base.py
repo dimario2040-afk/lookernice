@@ -20,6 +20,6 @@ class TaskCancelled(Exception):
 class SongResult:
     audio_bytes: bytes
     audio_ext: str  # mp3 | wav | flac | ogg | bin
-    provider: str  # suno | hf-musicgen | local-synth
+    provider: str  # ace-step | suno | hf-musicgen | local-synth
     thumbnail: bytes | None = None  # исходная обложка (будет сжата) или None
     audio_url: str = ""
