@@ -104,7 +104,7 @@ Dashboard → New → Web Service из этого же репозитория:
 - Start Command: `python -m songbot`
 - Health Check Path: `/healthz`, Plan: Free
 - Env: `SONGBOT_TELEGRAM_TOKEN`, `SONGBOT_WEBHOOK_SECRET` (**тот же, что на Fly**),
-  LLM-ключи, `PYTHON_VERSION=3.12.1`, `SONGBOT_KEEPALIVE=0`;
+  LLM-ключи, `PYTHON_VERSION=3.12.16` (не 3.12.1 — там баг typing Union), `SONGBOT_KEEPALIVE=0`;
   если используется роутер — ещё `SONGBOT_WEBHOOK_URL` (URL воркера, одинаковый на
   обоих хостах). Без роутера Render сам поставит webhook на себя при старте — но
   тогда после переключения роутером обратно на Fly его нужно разбудить/переключить

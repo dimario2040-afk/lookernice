@@ -15,8 +15,10 @@ services:
     startCommand: python -m songbot
     healthCheckPath: /healthz
     envVars:
+      # ВАЖНО: не 3.12.1 — в нём баг typing Union с unhashable-аргументами
+      # (падало на старте с TypeError в typing.py). Нужен >= 3.12.2.
       - key: PYTHON_VERSION
-        value: "3.12.1"
+        value: "3.12.16"
       - key: PYTHONUNBUFFERED
         value: "1"
       # Свой токен отдельного бота из @BotFather (не TELEGRAM_TOKEN MOG-бота!)
