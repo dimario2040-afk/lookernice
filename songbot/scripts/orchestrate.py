@@ -312,6 +312,11 @@ def render_push() -> None:
     if env.get("SUNO_COOKIE"):
         # Пробрасываем Suno-cookie как запасной вокальный уровень (не обязательно).
         values["SUNO_COOKIE"] = env["SUNO_COOKIE"]
+    # Качество текстов: для SongBot предпочитаем gpt-oss-120b (с редактором),
+    # qwen оставляем запасным — у него жёсткий лимит output-токенов в минуту.
+    for key in ("SONGBOT_GROQ_MODELS", "SONGBOT_LLM_TIMEOUT", "SONGBOT_LLM_DEADLINE"):
+        if env.get(key):
+            values[key] = env[key]
     service_id = _render_service_id(api_key)
     print(f"Render service: {service_id}")
     render_set_env(api_key, service_id, values)

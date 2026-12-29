@@ -84,6 +84,11 @@ class LyricsTests(unittest.TestCase):
         raw = "[Intro]\n(soft piano)\n[Verse 1]\nСтрока\n[Chorus]\nХук\n[Outro]"
         self.assertEqual(llm._normalize_section_tags(raw), raw)
 
+    def test_strip_syllable_notes(self) -> None:
+        raw = "Сосед в шесть утра (10)\nГремит (11)\n(О-о-о)\n(hey!)"
+        out = llm._strip_syllable_notes(raw)
+        self.assertEqual(out, "Сосед в шесть утра\nГремит\n(О-о-о)\n(hey!)")
+
 
 class FakeSuno:
     """Мок Suno (Clerk + studio API) на aiohttp-сервере."""
