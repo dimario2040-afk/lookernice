@@ -164,6 +164,15 @@ VOCAL_MAX_WAIT_HOURS = max(1, _int("SONGBOT_VOCAL_MAX_WAIT_HOURS", 36))
 # а cron воркера будит Render в срок (SQLite на Render эфемерный и теряется во сне).
 ROUTER_URL = (_env("SONGBOT_ROUTER_URL") or _env("CLOUDFLARE_WORKER_URL")).rstrip("/")
 
+# --- Полигональное видео под трек (рендер на нашем HF Space, CPU) ------------
+# После отправки MP3 бот просит Space отрисовать низкополигональное MP4 под
+# трек (энергия аудио → пульс фона и 3D-икосаэдра) и присылает видео отдельно.
+# Рендер на CPU Space'а, GPU-квоту ZeroGPU не тратит.
+POLY_VIDEO_ENABLED = _env("SONGBOT_POLY_VIDEO", "1").lower() in ("1", "true", "yes", "on")
+POLY_VIDEO_SPACE = _env("SONGBOT_POLY_VIDEO_SPACE")  # пусто → первый #jam-Space
+POLY_VIDEO_MAX_SECONDS = _float("SONGBOT_POLY_VIDEO_MAX_SECONDS", 90.0)
+POLY_VIDEO_TIMEOUT = _float("SONGBOT_POLY_VIDEO_TIMEOUT", 300.0)
+
 # --- LLM для текста песни ---------------------------------------------------
 # Порядок: Groq → Gemini → z.ai → OpenRouter → AIHubMix → DashScope.
 # Ключи те же, что у основного бота (см. корневой .env.example).

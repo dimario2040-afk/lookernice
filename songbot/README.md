@@ -38,7 +38,13 @@ local-synth: задача откладывается (`pending` + `not_before`),
 получает ETA («повторю через ~N ч, ≈ завтра в 12:31 МСК»), а копия задачи
 уходит в Cloudflare Worker (KV) — cron воркера будит Render в срок и
 возвращает задачу на `/internal/resume`. Продолжаем, пока не получим вокал
-или не выйдет `SONGBOT_VOCAL_MAX_WAIT_HOURS` (24 ч) — тогда отдаём демо.
+или не выйдет `SONGBOT_VOCAL_MAX_WAIT_HOURS` (36 ч) — тогда отдаём демо.
+
+**Полигональное видео.** После каждого трека бот рисует низкополигональное
+MP4 под музыку (энергия аудио → пульс фона и вращающегося 3D-икосаэдра) и
+присылает видео отдельным сообщением. Рендер идёт на CPU нашего HF Space
+(`/render_video`) — GPU-квоту ZeroGPU не тратит; отключается
+`SONGBOT_POLY_VIDEO=0`.
 
 ## Архитектура надёжности (анти-отказыватель)
 
@@ -249,6 +255,9 @@ gradio-приложения ACE-Step 1.5 (XL 4B turbo) на Hugging Face.
 | `SONGBOT_VOCAL_POLL_SECONDS` | `1800` | период повтора, если точный срок освобождения неизвестен |
 | `SONGBOT_VOCAL_MAX_WAIT_HOURS` | `36` | максимум ожидания вокала; после — демо-фолбэк с пояснением |
 | `SONGBOT_ROUTER_URL` | — | URL Cloudflare Worker для отложенных задач (`/defer` + cron-пробуждение) |
+| `SONGBOT_POLY_VIDEO` | `1` | `1` = после MP3 рисовать полигональное MP4 под трек (рендер на HF Space, CPU) |
+| `SONGBOT_POLY_VIDEO_SPACE` | — | Space для видео (по умолчанию первый `#jam`-Space из `ACESTEP_HF_SPACES`) |
+| `SONGBOT_POLY_VIDEO_MAX_SECONDS` / `SONGBOT_POLY_VIDEO_TIMEOUT` | `90` / `300` | макс. длина видео (сек) и таймаут рендера |
 | `HF_TOKEN` | — | бесплатный токен Hugging Face для MusicGen |
 | `HF_MUSIC_MODELS` / `HF_TIMEOUT` | `facebook/musicgen-small,facebook/musicgen-medium` / `150` | HF MusicGen |
 | `GROQ_API_KEY`, `GEMINI_API_KEY`, `MODEL_API_KEY`, `AIHUBMIX_API_KEY`, `DASHSCOPE_API_KEY`, `OPENROUTER_API_KEY` | — | ключи LLM (общие с MOG) |

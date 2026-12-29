@@ -435,6 +435,7 @@ class FakeBot:
     def __init__(self) -> None:
         self.messages: list[tuple[int, str]] = []
         self.audios: list[dict] = []
+        self.videos: list[dict] = []
 
     async def send_message(self, chat_id: int, text: str, **kwargs):  # noqa: ANN003
         self.messages.append((chat_id, text))
@@ -442,6 +443,10 @@ class FakeBot:
 
     async def send_audio(self, chat_id: int, **kwargs):  # noqa: ANN003
         self.audios.append({"chat_id": chat_id, **kwargs})
+        return None
+
+    async def send_video(self, chat_id: int, **kwargs):  # noqa: ANN003
+        self.videos.append({"chat_id": chat_id, **kwargs})
         return None
 
 
@@ -461,9 +466,11 @@ class WorkerFlowTests(unittest.IsolatedAsyncioTestCase):
         self.old_ace_url = getattr(config, "ACESTEP_API_URL", "")
         self.old_ace_hf = getattr(config, "ACESTEP_HF_ENABLED", True)
         self.old_router = getattr(config, "ROUTER_URL", "")
+        self.old_poly = getattr(config, "POLY_VIDEO_ENABLED", True)
         config.SUNO_COOKIE, config.HF_TOKEN, config.ACESTEP_API_URL = "", "", ""
         config.ACESTEP_HF_ENABLED = False
         config.ROUTER_URL = ""  # не ходить в Worker из тестов
+        config.POLY_VIDEO_ENABLED = False  # видео тестируем отдельным тестом
         pipeline.reset_cooldowns()
 
     async def asyncTearDown(self) -> None:
@@ -473,6 +480,7 @@ class WorkerFlowTests(unittest.IsolatedAsyncioTestCase):
         config.ACESTEP_API_URL = self.old_ace_url
         config.ACESTEP_HF_ENABLED = self.old_ace_hf
         config.ROUTER_URL = self.old_router
+        config.POLY_VIDEO_ENABLED = self.old_poly
         pipeline.reset_cooldowns()
         self.tmp.cleanup()
 
@@ -575,6 +583,34 @@ class WorkerFlowTests(unittest.IsolatedAsyncioTestCase):
         text = self.songbot_bot._status_text(row)
         self.assertIn("ждёт вокал-генератор", text)
         self.assertIn("МСК", text)
+
+    async def test_process_task_sends_poly_video(self) -> None:
+        config.POLY_VIDEO_ENABLED = True
+        uid = 560
+        tid = await db.create_task(uid, uid, "кот", "auto", "auto", "auto")
+        task = await db.claim_next_task()
+        assert task is not None
+        fake = FakeBot()
+
+        async def fake_plan(topic: str, mood: str, genre: str, vocal: str) -> llm.SongPlan:
+            return llm.fallback_plan(topic, mood, genre, vocal)
+
+        async def fake_video(audio_bytes: bytes, **kwargs):  # noqa: ANN003
+            self.assertGreater(len(audio_bytes), 1000)
+            self.assertIn("style", kwargs)
+            return b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16
+
+        with self._patch("songbot.llm.generate_plan", side_effect=fake_plan), self._patch(
+            "songbot.video_poly.make_poly_video", side_effect=fake_video
+        ):
+            await self.songbot_bot.process_task(fake, task)  # type: ignore[arg-type]
+        row = await db.get_task(tid)
+        assert row is not None
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(len(fake.audios), 1)
+        self.assertEqual(len(fake.videos), 1)
+        texts = "\n".join(m[1] for m in fake.messages)
+        self.assertIn("полигональное видео", texts.lower())
 
 
 class BotDiagTests(unittest.TestCase):

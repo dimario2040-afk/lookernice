@@ -37,7 +37,7 @@ from aiogram.types import (
 )
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler
 
-from . import audio_utils, banter, config, db, llm, pipeline
+from . import audio_utils, banter, config, db, llm, pipeline, video_poly
 from .providers.base import TaskCancelled
 
 log = logging.getLogger("songbot.bot")
@@ -1184,6 +1184,34 @@ async def process_task(bot: Bot, task: dict[str, Any]) -> None:
             if len(lyrics) > 3800:
                 lyrics = lyrics[:3800] + "…"
             await _send(bot, chat_id, f"📝 <b>Текст песни</b>\n\n<pre>{_esc(lyrics)}</pre>")
+
+        # Полигональное видео под трек (рендер на HF Space, CPU — не тратит квоту).
+        if bool(getattr(config, "POLY_VIDEO_ENABLED", True)):
+            try:
+                await _send(bot, chat_id, "🎬 Рисую полигональное видео под трек… ⏳")
+                video_bytes = await video_poly.make_poly_video(
+                    audio,
+                    style=f"{plan.style_key} {plan.style}",
+                    seed=task_id,
+                )
+                await bot.send_video(
+                    chat_id,
+                    video=BufferedInputFile(
+                        video_bytes, filename=_filename(plan.title, "mp4")
+                    ),
+                    caption=(
+                        f"🎬 <b>{_esc(plan.title)}</b>\n"
+                        f"🟣 Полигональное видео · {_esc(plan.style)}"
+                    ),
+                    parse_mode="HTML",
+                    supports_streaming=True,
+                )
+            except Exception:  # noqa: BLE001
+                log.warning(
+                    "Задача #%s: полигональное видео не получилось",
+                    task_id,
+                    exc_info=True,
+                )
 
         await db.finish_task(task_id, "done", provider=provider)
         log.info("Задача #%s: готово (%s, %d КБ)", task_id, provider, len(audio) // 1024)
