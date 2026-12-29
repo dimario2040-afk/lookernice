@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     title TEXT NOT NULL DEFAULT '',
     style TEXT NOT NULL DEFAULT '',
     lyrics TEXT NOT NULL DEFAULT '',
+    custom_lyrics TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
     provider TEXT NOT NULL DEFAULT '',
     error TEXT NOT NULL DEFAULT '',
@@ -76,6 +77,7 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
         ("not_before", "REAL NOT NULL DEFAULT 0"),
         ("attempts", "INTEGER NOT NULL DEFAULT 0"),
         ("sid", "TEXT NOT NULL DEFAULT ''"),
+        ("custom_lyrics", "TEXT NOT NULL DEFAULT ''"),
     ):
         if name not in cols:
             await conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {ddl}")
@@ -184,11 +186,22 @@ async def create_task(
     vocal: str,
     *,
     sid: str = "",
+    custom_lyrics: str = "",
 ) -> int:
     cur = await _conn().execute(
-        "INSERT INTO tasks (user_id, chat_id, topic, mood, genre, vocal, created_at, sid) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (user_id, chat_id, topic, mood, genre, vocal, time.time(), sid[:64]),
+        "INSERT INTO tasks (user_id, chat_id, topic, mood, genre, vocal, created_at, sid, custom_lyrics) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            user_id,
+            chat_id,
+            topic,
+            mood,
+            genre,
+            vocal,
+            time.time(),
+            sid[:64],
+            (custom_lyrics or "")[:4000],
+        ),
     )
     await _conn().commit()
     return int(cur.lastrowid)
@@ -215,6 +228,7 @@ async def add_resumed_task(
     genre: str,
     vocal: str,
     created_at: float = 0.0,
+    custom_lyrics: str = "",
 ) -> int | None:
     """Вернуть отложенную задачу из Worker'а в локальную БД (после пробуждения).
 
@@ -226,8 +240,8 @@ async def add_resumed_task(
         if rows:
             return None
     cur = await _conn().execute(
-        "INSERT INTO tasks (user_id, chat_id, topic, mood, genre, vocal, created_at, sid) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO tasks (user_id, chat_id, topic, mood, genre, vocal, created_at, sid, custom_lyrics) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             int(user_id),
             int(chat_id),
@@ -237,6 +251,7 @@ async def add_resumed_task(
             str(vocal or "auto"),
             float(created_at or time.time()),
             sid,
+            str(custom_lyrics or "")[:4000],
         ),
     )
     await _conn().commit()

@@ -143,6 +143,9 @@ HELP_TEXT = (
     "Как это работает:\n"
     "• Просто напиши тему сообщением (без команд) — я сам подберу настроение, "
     "жанр и вокал и сразу возьму песню в работу.\n"
+    "• <b>Свои стихи?</b> Пришли текст в личку несколькими строками (или с тегами "
+    "[Куплет]/[Припев]) — спою его как есть, без переписывания.\n"
+    "• К каждой песне пришлю MP3, текст и полигональное видео 🎬\n"
     "• /song — если хочешь выбрать всё вручную: тему, настроение, жанр, вокал.\n"
     "• В группах я иногда встреваю с комментарием, когда слышу что-то "
     "НЕУЮТНОЕ. Не обращай внимания 😬\n\n"
@@ -265,24 +268,67 @@ def _infer_song_params(text: str) -> dict[str, str]:
     return {"mood": mood, "genre": genre, "vocal": vocal}
 
 
+_LYRICS_TAG_RE = re.compile(
+    r"\[(?:куплет|припев|предприпев|бридж|интро|аутро|финал|соло|"
+    r"verse|chorus|bridge|intro|outro|hook|pre[- ]?chorus|post[- ]?chorus|solo)[^\]]*\]",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_lyrics(text: str) -> bool:
+    """Свои стихи? Многострочный текст или текст с тегами секций."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if _LYRICS_TAG_RE.search(t):
+        return True
+    lines = [ln for ln in t.splitlines() if ln.strip()]
+    return len(lines) >= 2 and len(t) >= 10
+
+
 async def _auto_song_from_text(message: Message, state: FSMContext) -> None:
-    """Свободный текст в личке = сразу заказ песни (без /song и лишних кнопок)."""
+    """Свободный текст в личке = сразу заказ песни (без /song и лишних кнопок).
+
+    Многострочный текст или текст с тегами [Куплет]/[Припев]/[Verse] считается
+    готовыми стихами пользователя (уходят в трек как есть, LLM только оформляет
+    название/стиль/caption). Одиночная фраза — тема для LLM.
+    """
     if not message.from_user:
         return
-    topic = re.sub(r"\s+", " ", message.text or "").strip()
+    raw_text = (message.text or "").strip()
     chat_id = message.chat.id
     user_id = message.from_user.id
-    if len(topic) < 2:
-        await _send(message.bot, chat_id, "🤔 Слишком коротко. Напиши тему хотя бы пару слов.")
-        return
-    if len(topic) > config.MAX_TOPIC_LEN:
-        await _send(
-            message.bot,
-            chat_id,
-            f"✂️ Тема длинновата ({len(topic)} симв.). Сократи до {config.MAX_TOPIC_LEN} символов.",
+    custom_lyrics = ""
+    if _looks_like_lyrics(raw_text):
+        if len(raw_text) > 3500:
+            await _send(
+                message.bot,
+                chat_id,
+                f"✂️ Стихи длинноваты ({len(raw_text)} симв.). Сократи до 3500 — и спою как есть.",
+            )
+            return
+        custom_lyrics = raw_text
+        first_line = next(
+            (ln.strip() for ln in raw_text.splitlines() if ln.strip() and not ln.strip().startswith("[")),
+            "",
         )
-        return
+        first_line = re.sub(r"\[[^\]]*\]", "", first_line).strip().strip(".,!?:;-—")
+        topic = (first_line or "свои стихи")[: config.MAX_TOPIC_LEN]
+    else:
+        topic = re.sub(r"\s+", " ", raw_text).strip()
+        if len(topic) < 2:
+            await _send(message.bot, chat_id, "🤔 Слишком коротко. Напиши тему хотя бы пару слов.")
+            return
+        if len(topic) > config.MAX_TOPIC_LEN:
+            await _send(
+                message.bot,
+                chat_id,
+                f"✂️ Тема длинновата ({len(topic)} симв.). Сократи до {config.MAX_TOPIC_LEN} символов.",
+            )
+            return
     refusal = llm.is_disallowed(topic)
+    if not refusal and custom_lyrics:
+        refusal = llm.is_disallowed(custom_lyrics)
     if refusal:
         await _send(message.bot, chat_id, f"🚫 {_esc(refusal)}")
         return
@@ -312,10 +358,12 @@ async def _auto_song_from_text(message: Message, state: FSMContext) -> None:
         genre=params["genre"],
         vocal=params["vocal"],
         sid=uuid.uuid4().hex[:12],
+        custom_lyrics=custom_lyrics,
     )
     await state.clear()
     pos = await db.queue_position(task_id)
     eta_text = await _eta_line()
+    lyrics_line = "✍️ Стихи: твои (спою как есть)\n" if custom_lyrics else ""
     await _send(
         message.bot,
         chat_id,
@@ -323,7 +371,8 @@ async def _auto_song_from_text(message: Message, state: FSMContext) -> None:
         f"📝 Тема: <b>{_esc(topic)}</b>\n"
         f"🎭 Настроение: {MOOD_LABEL.get(params['mood'], params['mood'])}\n"
         f"🎸 Жанр: {GENRE_LABEL.get(params['genre'], params['genre'])}\n"
-        f"🎤 Вокал: {VOCAL_LABEL.get(params['vocal'], params['vocal'])}\n\n"
+        f"🎤 Вокал: {VOCAL_LABEL.get(params['vocal'], params['vocal'])}\n"
+        f"{lyrics_line}\n"
         f"Задача #{task_id} в очереди (позиция {pos}).\n"
         f"{eta_text}\n\n"
         "Хочешь выбрать параметры сам — /song. Отмена — /cancel.",
@@ -544,7 +593,8 @@ async def on_start(message: Message, state: FSMContext) -> None:
         "Я сочиняю песни по твоему запросу: ты пишешь тему, я присылаю готовый трек "
         "с обложкой и текстом. <b>Полностью бесплатно.</b>\n\n"
         "Просто напиши тему сообщением — сразу возьму в работу. Или /song — "
-        f"выбрать настроение, жанр и вокал вручную. Лимит — {config.DAILY_LIMIT} песен в день.",
+        f"выбрать настроение, жанр и вокал вручную. Лимит — {config.DAILY_LIMIT} песен в день.\n"
+        "Готовые стихи? Пришли их несколькими строками — спою как есть.",
         _main_kb(),
     )
 
@@ -1007,6 +1057,7 @@ async def _defer_remote(task: dict[str, Any], not_before: float) -> None:
             "mood": task["mood"],
             "genre": task["genre"],
             "vocal": task["vocal"],
+            "custom_lyrics": task.get("custom_lyrics") or "",
             "created_at": float(task.get("created_at") or time.time()),
         },
     }
@@ -1041,8 +1092,18 @@ async def process_task(bot: Bot, task: dict[str, Any]) -> None:
     try:
         if await db.is_cancel_requested(task_id):
             raise TaskCancelled()
+        custom_lyrics = str(task.get("custom_lyrics") or "").strip()
         try:
-            plan = await llm.generate_plan(task["topic"], task["mood"], task["genre"], task["vocal"])
+            if custom_lyrics:
+                plan = await llm.generate_plan(
+                    task["topic"],
+                    task["mood"],
+                    task["genre"],
+                    task["vocal"],
+                    custom_lyrics=custom_lyrics,
+                )
+            else:
+                plan = await llm.generate_plan(task["topic"], task["mood"], task["genre"], task["vocal"])
         except llm.PlanRefusal as exc:
             await db.finish_task(task_id, "failed", error=f"refusal: {exc}")
             await _send(bot, chat_id, f"🚫 {_esc(exc)}")
@@ -1409,6 +1470,7 @@ async def _run_webhook(bot: Bot, dp: Dispatcher) -> None:
                 genre=str(t.get("genre") or "auto"),
                 vocal=str(t.get("vocal") or "auto"),
                 created_at=float(t.get("created_at") or 0.0),
+                custom_lyrics=str(t.get("custom_lyrics") or ""),
             )
         except Exception:  # noqa: BLE001
             log.exception("resume: не удалось добавить задачу")

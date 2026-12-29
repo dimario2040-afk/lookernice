@@ -578,19 +578,53 @@ async def _refine_with_editor(
     return refined
 
 
-async def generate_plan(topic: str, mood: str, genre: str, vocal: str) -> SongPlan:
-    """Генерирует план песни. Бросает PlanRefusal на запрещённый запрос."""
+def _apply_custom_lyrics(plan: SongPlan, custom_lyrics: str) -> SongPlan:
+    """Подставить пользовательские стихи (как есть, с нормализацией тегов).
+
+    LLM при этом всё равно оформляет название/стиль/caption; здесь мы
+    фиксируем текст, язык вокала и оценку длительности под него.
+    """
+    text = _normalize_section_tags(_strip_syllable_notes(custom_lyrics or "")).strip()
+    if not text:
+        return plan
+    text = text[:4000]
+    plan.lyrics = text
+    plan.language = _coerce_language(None, text, plan.title or "")
+    if not plan.instrumental:
+        plan.duration = _estimate_duration(text, False)
+    return plan
+
+
+async def generate_plan(
+    topic: str, mood: str, genre: str, vocal: str, *, custom_lyrics: str = ""
+) -> SongPlan:
+    """Генерирует план песни. Бросает PlanRefusal на запрещённый запрос.
+
+    custom_lyrics — готовые стихи пользователя: LLM оформляет только метаданные
+    (название/стиль/ace_caption/...), а текст остаётся ровно пользовательским.
+    """
     refusal = is_disallowed(topic)
     if refusal:
         raise PlanRefusal(refusal)
+    custom = (custom_lyrics or "").strip()
+    if custom:
+        log.info("Текст песни: пользовательские стихи (%d симв.)", len(custom))
 
     targets = _targets()
     if targets:
         deadline = time.monotonic() + max(5.0, float(os.getenv("SONGBOT_LLM_DEADLINE", "45")))
         timeout = max(3.0, float(os.getenv("SONGBOT_LLM_TIMEOUT", "15")))
+        plan_topic = topic
+        if custom:
+            # Даём LLM первую строку стихов как тему, чтобы название/стиль были в тему.
+            first_line = next(
+                (ln.strip() for ln in custom.splitlines() if ln.strip() and not ln.strip().startswith("[")),
+                topic,
+            )
+            plan_topic = re.sub(r"\[[^\]]*\]", "", first_line).strip()[:120] or topic
         messages = [
             {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": _user_prompt(topic, mood, genre, vocal)},
+            {"role": "user", "content": _user_prompt(plan_topic, mood, genre, vocal)},
         ]
         async with aiohttp.ClientSession() as session:
             for label, base, model in targets:
@@ -603,7 +637,7 @@ async def generate_plan(topic: str, mood: str, genre: str, vocal: str) -> SongPl
                 if raw is None:
                     continue
                 try:
-                    plan = _coerce_plan(raw, topic, mood, genre, vocal)
+                    plan = _coerce_plan(raw, plan_topic, mood, genre, vocal)
                 except PlanRefusal:
                     raise
                 if plan is not None:
@@ -617,7 +651,7 @@ async def generate_plan(topic: str, mood: str, genre: str, vocal: str) -> SongPl
                             base,
                             model,
                             plan,
-                            topic,
+                            plan_topic,
                             mood,
                             genre,
                             vocal,
@@ -630,11 +664,14 @@ async def generate_plan(topic: str, mood: str, genre: str, vocal: str) -> SongPl
                         refined = None
                     if refined is not None:
                         plan = refined
+                    if custom:
+                        plan = _apply_custom_lyrics(plan, custom)
                     log.info("Текст песни: %s (%s)", plan.source, plan.title)
                     return plan
         log.warning("Все LLM недоступны — падаю на шаблонного автора")
 
-    return fallback_plan(topic, mood, genre, vocal)
+    plan = fallback_plan(topic, mood, genre, vocal)
+    return _apply_custom_lyrics(plan, custom) if custom else plan
 
 
 # --------------------------------------------------------------- шаблонный автор

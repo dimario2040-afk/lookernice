@@ -574,6 +574,31 @@ class WorkerFlowTests(unittest.IsolatedAsyncioTestCase):
         # Отложенная задача не подхватывается воркером, пока срок не наступил.
         self.assertIsNone(await db.claim_next_task())
 
+    async def test_process_task_passes_custom_lyrics(self) -> None:
+        uid = 561
+        lyrics = "[Куплет]\nГорит завод\n[Припев]\nГремит металл"
+        tid = await db.create_task(
+            uid, uid, "Горит завод", "auto", "auto", "auto", custom_lyrics=lyrics
+        )
+        task = await db.claim_next_task()
+        assert task is not None
+        fake = FakeBot()
+        seen: dict = {}
+
+        async def fake_plan(topic, mood, genre, vocal, *, custom_lyrics=""):
+            seen["custom_lyrics"] = custom_lyrics
+            base = llm.fallback_plan(topic, mood, genre, vocal)
+            return llm._apply_custom_lyrics(base, custom_lyrics)
+
+        with self._patch("songbot.llm.generate_plan", side_effect=fake_plan):
+            await self.songbot_bot.process_task(fake, task)  # type: ignore[arg-type]
+        self.assertEqual(seen["custom_lyrics"], lyrics)
+        row = await db.get_task(tid)
+        assert row is not None
+        self.assertEqual(row["status"], "done")
+        self.assertIn("[Verse]", row["lyrics"])
+        self.assertIn("Горит завод", row["lyrics"])
+
     async def test_status_text_shows_wait_eta(self) -> None:
         uid = 559
         tid = await db.create_task(uid, uid, "кот", "auto", "auto", "auto")
@@ -654,6 +679,66 @@ class BotDiagTests(unittest.TestCase):
         self.assertEqual(
             songbot_bot._humanize_reason(""), "вокальный генератор временно недоступен"
         )
+
+    def test_looks_like_lyrics(self) -> None:
+        from songbot import bot as songbot_bot
+
+        self.assertFalse(songbot_bot._looks_like_lyrics("песня про кота"))
+        self.assertFalse(songbot_bot._looks_like_lyrics(""))
+        self.assertFalse(songbot_bot._looks_like_lyrics("а\nб"))
+        self.assertTrue(songbot_bot._looks_like_lyrics("Горит завод\nГремит металл"))
+        self.assertTrue(
+            songbot_bot._looks_like_lyrics("Текст без переносов [Куплет 1] и припев [Припев]")
+        )
+
+
+class CustomLyricsTests(unittest.TestCase):
+    def test_apply_custom_lyrics_overrides_text_lang_duration(self) -> None:
+        plan = llm.fallback_plan("кот", "fun", "pop", "male")
+        custom = "[Куплет 1]\nГорит завод, гремит металл\n[Припев]\nЭто тест, это металл (5)"
+        out = llm._apply_custom_lyrics(plan, custom)
+        self.assertIn("[Verse 1]", out.lyrics)
+        self.assertIn("[Chorus]", out.lyrics)
+        self.assertIn("Горит завод", out.lyrics)
+        self.assertNotIn("(5)", out.lyrics)
+        self.assertEqual(out.language, "ru")
+        self.assertGreaterEqual(out.duration, 35.0)
+
+    def test_apply_custom_lyrics_empty_keeps_plan(self) -> None:
+        plan = llm.fallback_plan("кот", "fun", "pop", "male")
+        before = plan.lyrics
+        out = llm._apply_custom_lyrics(plan, "   ")
+        self.assertEqual(out.lyrics, before)
+
+
+class CustomLyricsDbTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_db = config.DB_PATH
+        config.DB_PATH = os.path.join(self.tmp.name, "cl.db")
+        await db.init_db(config.DB_PATH)
+
+    async def asyncTearDown(self) -> None:
+        await db.close_db()
+        config.DB_PATH = self.old_db
+        self.tmp.cleanup()
+
+    async def test_custom_lyrics_persist_and_resume(self) -> None:
+        uid = 445
+        tid = await db.create_task(
+            uid, uid, "кот", "auto", "auto", "auto", custom_lyrics="[Куплет]\nМяу"
+        )
+        row = await db.get_task(tid)
+        assert row is not None
+        self.assertEqual(row["custom_lyrics"], "[Куплет]\nМяу")
+        new_id = await db.add_resumed_task(
+            sid="sid-cl", user_id=uid, chat_id=uid, topic="кот",
+            mood="auto", genre="auto", vocal="auto", custom_lyrics="строка1\nстрока2",
+        )
+        self.assertIsNotNone(new_id)
+        row2 = await db.get_task(int(new_id))
+        assert row2 is not None
+        self.assertEqual(row2["custom_lyrics"], "строка1\nстрока2")
 
 
 class WebhookHandlerTests(unittest.IsolatedAsyncioTestCase):
