@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import base64
 import tempfile
 import unittest
 from pathlib import Path
@@ -70,12 +71,15 @@ class FakeClientFactory:
     def __init__(self, plan: dict[str, tuple]) -> None:
         self.plan = plan
         self.created: list[tuple[str, str | None]] = []
+        self.predictors: list[FakePredictor] = []
 
     def __call__(self, space: str, token: str | None = None, verbose: bool = False):
         self.verbose = verbose
         self.created.append((space, token))
         result, exc = self.plan[space]
-        return FakeClient(FakePredictor(result=result, exc=exc), token)
+        predictor = FakePredictor(result=result, exc=exc)
+        self.predictors.append(predictor)
+        return FakeClient(predictor, token)
 
 
 class AceHfProviderTests(unittest.IsolatedAsyncioTestCase):
@@ -255,6 +259,38 @@ class AceHfProviderTests(unittest.IsolatedAsyncioTestCase):
         eta = ace_hf.next_attempt_in()
         self.assertGreater(eta, 100)
         self.assertLessEqual(eta, 120)
+
+    def test_split_space_protocols(self) -> None:
+        self.assertEqual(ace_hf._split_space("a/b"), ("a/b", "playground"))
+        self.assertEqual(ace_hf._split_space("a/b#jam"), ("a/b", "jam"))
+        self.assertEqual(ace_hf._split_space(" a/b#JAM "), ("a/b", "jam"))
+
+    async def test_jam_protocol_success(self) -> None:
+        config.ACESTEP_HF_SPACES = ["space/jam#jam"]
+        wav = b"RIFF\x00\x00\x00\x00WAVE" + b"\x02" * 32
+        payload = "data:audio/wav;base64," + base64.b64encode(wav).decode()
+        factory = self._install({"space/jam": (payload, None)})
+
+        result = await ace_hf.generate_ace_hf(self._plan(duration=130.0))
+
+        self.assertEqual(result.provider, "ace-hf")
+        self.assertEqual(result.audio_ext, "wav")
+        self.assertEqual(result.audio_bytes, wav)
+        self.assertEqual(factory.created, [("space/jam", "hf_test_token")])
+        args, kwargs = factory.predictors[0].calls[0]
+        self.assertEqual(args, ())
+        self.assertEqual(kwargs["api_name"], "/generate")
+        self.assertEqual(kwargs["prompt"], "industrial metal, male baritone vocal")
+        self.assertEqual(kwargs["lyrics"], "[Куплет 1]\nМяу")
+        self.assertEqual(kwargs["audio_duration"], 130.0)
+        self.assertEqual(kwargs["infer_step"], 8)
+        self.assertNotIn("hf_token", kwargs)
+
+    async def test_jam_bad_result_is_provider_error(self) -> None:
+        config.ACESTEP_HF_SPACES = ["space/jam#jam"]
+        self._install({"space/jam": ("not an audio payload", None)})
+        with self.assertRaises(ProviderError):
+            await ace_hf.generate_ace_hf(self._plan())
 
 
 if __name__ == "__main__":

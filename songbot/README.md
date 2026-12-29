@@ -160,9 +160,13 @@ KV-неймспейс и cron больше не нужны (один бэкен�
 gradio-приложения ACE-Step 1.5 (XL 4B turbo) на Hugging Face.
 
 - **Список Space'ов** — `ACESTEP_HF_SPACES` (через запятую, пробуются по
-  очереди): флагман `ACE-Music/Ace-Step-v1.5` и рабочий форк
-  `Kansasfan/ace-step-music-studio`. Плейс (текст/BPM/тональность) делает
-  наш LLM-планировщик, встроенный LM-планировщик Space выключен.
+  очереди). Формат: `space/id` — плейграунд `/generation_wrapper`, либо
+  `space/id#jam` — упрощённый `/generate` (prompt+lyrics → WAV).
+  По умолчанию первым стоит **наш форк** `MoleHistory/ace-step-jam-ru#jam`
+  (ZeroGPU, XL turbo, язык вокала определяется по тексту: кириллица → ru,
+  иначе en; API: `/generate`), за ним публичные `ACE-Music/Ace-Step-v1.5` и
+  `Kansasfan/ace-step-music-studio` как фолбэки. Плейс (текст/BPM/тональность)
+  делает наш LLM-планировщик, встроенный LM-планировщик Space выключен.
 - **Квоты ZeroGPU** (считаются на вызывающего, сброс через 24ч после первого
   использования): анонимно ~2 мин GPU/день (примерно одна песня),
   бесплатный HF-аккаунт ~5 мин/день (2–4 песни), PRO 40 мин. Хендлер
@@ -236,7 +240,7 @@ gradio-приложения ACE-Step 1.5 (XL 4B turbo) на Hugging Face.
 | `ACESTEP_TIMEOUT` / `ACESTEP_POLL_SECONDS` | `1200` / `5` | ожидание и период опроса задачи |
 | `ACESTEP_BATCH_SIZE` / `ACESTEP_THINKING` / `ACESTEP_STEPS` | `1` / `0` / `8` | параметры генерации |
 | `ACESTEP_HF_ENABLED` | `1` | уровень ACE-Step на ZeroGPU Space'ах HF |
-| `ACESTEP_HF_SPACES` | `ACE-Music/Ace-Step-v1.5,Kansasfan/ace-step-music-studio` | список Space'ов через запятую, пробуются по очереди |
+| `ACESTEP_HF_SPACES` | `MoleHistory/ace-step-jam-ru#jam,ACE-Music/Ace-Step-v1.5,Kansasfan/ace-step-music-studio` | список Space'ов через запятую, пробуются по очереди (`#jam` = протокол /generate) |
 | `ACESTEP_HF_TOKEN` | — | HF-токен для ZeroGPU-квоты (пусто = `HF_TOKEN`, иначе анонимно ~2 мин GPU/день) |
 | `ACESTEP_HF_MODEL` | `acestep-v15-xl-turbo` | DiT-модель в Space (XL 4B turbo) |
 | `ACESTEP_HF_TIMEOUT` | `900` | таймаут генерации на Space (сек, с учётом очереди) |

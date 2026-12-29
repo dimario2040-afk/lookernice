@@ -130,12 +130,17 @@ ACESTEP_COOLDOWN = max(5, _int("ACESTEP_COOLDOWN", 120))
 # запроса). Хендлер плейграунда запрашивает 180с GPU, поэтому при остатке
 # меньше генерация отклоняется до сброса. Токен также включает HF MusicGen.
 # Плейс-план делает наш LLM, поэтому LM-планировщик Space (thinking) выключен.
+# Формат записи ACESTEP_HF_SPACES через запятую:
+#   space/id        — плейграунд-протокол /generation_wrapper (49 аргументов);
+#   space/id#jam    — упрощённый /generate (prompt+lyrics → WAV data-URL),
+#                     так работает наш форк MoleHistory/ace-step-jam-ru
+#                     (русский вокал, XL turbo, ZeroGPU).
 ACESTEP_HF_ENABLED = _env("ACESTEP_HF_ENABLED", "1").lower() in ("1", "true", "yes", "on")
 ACESTEP_HF_SPACES = [
     s.strip()
     for s in _env(
         "ACESTEP_HF_SPACES",
-        "ACE-Music/Ace-Step-v1.5,Kansasfan/ace-step-music-studio",
+        "MoleHistory/ace-step-jam-ru#jam,ACE-Music/Ace-Step-v1.5,Kansasfan/ace-step-music-studio",
     ).split(",")
     if s.strip()
 ]

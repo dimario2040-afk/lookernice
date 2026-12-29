@@ -22,6 +22,7 @@ LM-планировщик Space (параметр thinking) всегда вык�
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import re
@@ -85,10 +86,39 @@ def _caption(plan: Any) -> str:
     return style[:2000]
 
 
+def _split_space(entry: str) -> tuple[str, str]:
+    """Запись списка Space'ов: ``space/id`` (playground) или ``space/id#jam``.
+
+    Возвращает (id_space, протокол). Протокол:
+      * ``playground`` — /generation_wrapper (49 аргументов, плейграунд v1.5);
+      * ``jam`` — /generate (prompt, lyrics, duration, ...), возвращает WAV
+        data-URL (наш форк MoleHistory/ace-step-jam-ru).
+    """
+    raw = str(entry or "").strip()
+    sid, _, proto = raw.partition("#")
+    return sid.strip(), (proto.strip().lower() or "playground")
+
+
+def _lyrics(plan: Any) -> str:
+    if bool(getattr(plan, "instrumental", False)):
+        return "[Instrumental]"
+    return str(getattr(plan, "lyrics", "") or "")
+
+
+def _jam_duration(plan: Any) -> float:
+    """Длительность для jam-протокола: 10..240с (time_limit Space'а = 240с)."""
+    try:
+        duration = float(getattr(plan, "duration", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    if duration <= 0:
+        return 90.0
+    return float(max(10.0, min(240.0, duration)))
+
+
 def _build_args(plan: Any) -> list[Any]:
     """49 аргументов /generation_wrapper (порядок как в UI плейграунда v1.5)."""
-    instrumental = bool(getattr(plan, "instrumental", False))
-    lyrics = "[Instrumental]" if instrumental else str(getattr(plan, "lyrics", "") or "")
+    lyrics = _lyrics(plan)
     language = str(getattr(plan, "language", "") or "").strip().lower() or "ru"
     try:
         bpm = int(getattr(plan, "bpm", 0) or 0)
@@ -178,8 +208,25 @@ def _read_audio_file(path: str) -> tuple[bytes, str]:
     return data, ext
 
 
-def _extract_audio(result: Any) -> tuple[bytes, str]:
-    """Достать первый готовый семпл из выхода generation_wrapper."""
+def _extract_audio(result: Any, proto: str = "playground") -> tuple[bytes, str]:
+    """Достать аудио из ответа Space'а.
+
+    * jam — строка-данные ``data:audio/wav;base64,...`` (наш форк JAM);
+    * playground — 38-элементный tuple, аудио в слотах 0..7 (пути к файлам).
+    """
+    if proto == "jam":
+        if isinstance(result, str) and result.startswith("data:audio"):
+            head, _, payload = result.partition(",")
+            try:
+                data = base64.b64decode(payload)
+            except Exception as exc:  # noqa: BLE001
+                raise ProviderError(f"ace-hf: битый base64 от Space: {exc}") from exc
+            if not data:
+                raise ProviderError("ace-hf: пустое аудио в data-URL")
+            ext = "wav" if "wav" in head.lower() else "mp3"
+            return data, ext
+        text = str(result or "").strip().replace("\n", " ")
+        raise ProviderError(f"ace-hf: неожиданный ответ Space: {text[:200] or 'пусто'}")
     if not isinstance(result, (list, tuple)):
         raise ProviderError(f"ace-hf: неожиданный результат: {str(result)[:200]}")
     for idx in range(min(_AUDIO_SLOTS, len(result))):
@@ -200,7 +247,7 @@ def _extract_audio(result: Any) -> tuple[bytes, str]:
     raise ProviderError(f"ace-hf: без аудио ({status or 'пустой результат'})")
 
 
-def _predict_space(space: str, args: list[Any], token: str) -> Any:
+def _predict_space(entry: str, plan: Any, token: str) -> Any:
     """Синхронный вызов Space через gradio_client (работает в потоке).
 
     В gradio_client 2.x параметр токена называется ``token`` (в 1.x был
@@ -208,11 +255,24 @@ def _predict_space(space: str, args: list[Any], token: str) -> Any:
     """
     if _GradioClient is None:
         raise ProviderUnavailable("ace-hf: gradio_client не установлен")
+    sid, proto = _split_space(entry)
     kwargs: dict[str, Any] = {"verbose": False}
     if token:
         kwargs["token"] = token
-    client = _GradioClient(space, **kwargs)
-    return client.predict(*args, api_name="/generation_wrapper")
+    client = _GradioClient(sid, **kwargs)
+    if proto == "jam":
+        return client.predict(
+            prompt=_caption(plan),
+            lyrics=_lyrics(plan)[:6000],
+            audio_duration=_jam_duration(plan),
+            infer_step=max(1, int(getattr(config, "ACESTEP_STEPS", 8) or 8)),
+            guidance_scale=7.0,
+            seed=-1,
+            lora_name_or_path="",
+            lora_weight=0.8,
+            api_name="/generate",
+        )
+    return client.predict(*_build_args(plan), api_name="/generation_wrapper")
 
 
 async def _is_cancelled(cancel_check: Callable[[], Awaitable[bool]] | None) -> bool:
@@ -241,7 +301,6 @@ async def generate_ace_hf(
         raise ProviderUnavailable("ace-hf: gradio_client не установлен")
 
     token = _token()
-    args = _build_args(plan)
     timeout = float(getattr(config, "ACESTEP_HF_TIMEOUT", 900.0) or 900.0)
     if timeout <= 0:
         timeout = 900.0
@@ -263,7 +322,7 @@ async def generate_ace_hf(
             raise TaskCancelled()
         try:
             result = await asyncio.wait_for(
-                asyncio.to_thread(_predict_space, space, args, token),
+                asyncio.to_thread(_predict_space, space, plan, token),
                 timeout=timeout,
             )
         except asyncio.TimeoutError:
@@ -296,15 +355,17 @@ async def generate_ace_hf(
             errors.append(f"{space}: {message[:180]}")
             continue
 
-        # Успешный predict ещё не значит готовое аудио: Space может вернуть
-        # статус «Model not fully initialized» без семплов.
-        status = _extract_status(result)
-        if any(mark in status.lower() for mark in _BROKEN_MARKS):
-            _cooldown_space(space, 6 * 3600.0)
-            errors.append(f"{space}: Space без модели ({status[:150]})")
-            continue
+        # Успешный predict ещё не значит готовое аудио: Space-плейграунд может
+        # вернуть статус «Model not fully initialized» без семплов.
+        proto = _split_space(space)[1]
+        if proto == "playground":
+            status = _extract_status(result)
+            if any(mark in status.lower() for mark in _BROKEN_MARKS):
+                _cooldown_space(space, 6 * 3600.0)
+                errors.append(f"{space}: Space без модели ({status[:150]})")
+                continue
         try:
-            audio, ext = _extract_audio(result)
+            audio, ext = _extract_audio(result, proto)
         except ProviderError as exc:
             message = str(exc)
             if any(mark in message.lower() for mark in _BROKEN_MARKS):
