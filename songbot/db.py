@@ -55,6 +55,26 @@ CREATE TABLE IF NOT EXISTS processed_updates (
     seen_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_processed_seen ON processed_updates(seen_at);
+
+CREATE TABLE IF NOT EXISTS referrals (
+    invitee_id INTEGER PRIMARY KEY,
+    inviter_id INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_bonus (
+    user_id INTEGER PRIMARY KEY,
+    bonus INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    user_id INTEGER NOT NULL DEFAULT 0,
+    meta TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_name ON events(name, created_at);
 """
 
 
@@ -338,6 +358,62 @@ async def prune_processed_updates(older_than: float = 7 * 86400) -> int:
     )
     await _conn().commit()
     return int(cur.rowcount or 0)
+
+
+# ------------------------------------------------------- воронка: рефералы, бонусы
+
+
+async def register_referral(inviter_id: int, invitee_id: int) -> bool:
+    """Зарегистрировать приглашение. True — новый реферал (invitee ещё не был)."""
+    inviter_id, invitee_id = int(inviter_id), int(invitee_id)
+    if inviter_id <= 0 or invitee_id <= 0 or inviter_id == invitee_id:
+        return False
+    cur = await _conn().execute(
+        "INSERT OR IGNORE INTO referrals (invitee_id, inviter_id, created_at) VALUES (?, ?, ?)",
+        (invitee_id, inviter_id, time.time()),
+    )
+    await _conn().commit()
+    return cur.rowcount == 1
+
+
+async def get_bonus(user_id: int) -> int:
+    """Бонусные песни к дневному лимиту (за приглашения друзей)."""
+    rows = await _fetchall("SELECT bonus FROM user_bonus WHERE user_id=?", (int(user_id),))
+    return int(rows[0]["bonus"]) if rows else 0
+
+
+async def add_bonus(user_id: int, delta: int) -> int:
+    await _conn().execute(
+        "INSERT INTO user_bonus (user_id, bonus) VALUES (?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET bonus = bonus + excluded.bonus",
+        (int(user_id), int(delta)),
+    )
+    await _conn().commit()
+    return await get_bonus(user_id)
+
+
+async def log_event(name: str, user_id: int = 0, meta: str = "") -> None:
+    """Событие воронки (start/song/song_done/video/deferred/referral/...)."""
+    try:
+        await _conn().execute(
+            "INSERT INTO events (name, user_id, meta, created_at) VALUES (?, ?, ?, ?)",
+            (str(name)[:40], int(user_id or 0), str(meta or "")[:300], time.time()),
+        )
+        await _conn().commit()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def funnel_counts() -> dict[str, int]:
+    """Сводка воронки для админского /funnel."""
+    out: dict[str, int] = {}
+    for r in await _fetchall("SELECT name, COUNT(*) AS n FROM events GROUP BY name"):
+        out[str(r["name"])] = int(r["n"])
+    rows = await _fetchall("SELECT COUNT(*) AS n FROM referrals")
+    out["referrals"] = int(rows[0]["n"]) if rows else 0
+    rows = await _fetchall("SELECT COUNT(DISTINCT user_id) AS n FROM tasks")
+    out["unique_users"] = int(rows[0]["n"]) if rows else 0
+    return out
 
 
 async def save_plan(task_id: int, title: str, style: str, lyrics: str) -> None:

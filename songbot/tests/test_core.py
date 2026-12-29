@@ -691,6 +691,19 @@ class BotDiagTests(unittest.TestCase):
             songbot_bot._looks_like_lyrics("Текст без переносов [Куплет 1] и припев [Припев]")
         )
 
+    def test_ref_link_and_share_kb(self) -> None:
+        from songbot import bot as songbot_bot
+
+        link = songbot_bot._ref_link(42)
+        self.assertIn("start=ref_42", link)
+        self.assertIn("t.me/", link)
+        kb = songbot_bot._share_kb(42, "Кот")
+        buttons = kb.inline_keyboard[0]
+        self.assertEqual(len(buttons), 2)
+        self.assertTrue(all(getattr(b, "url", None) for b in buttons))
+        self.assertIn("share/url", buttons[0].url)
+        self.assertIn("ref_42", buttons[1].url)
+
 
 class CustomLyricsTests(unittest.TestCase):
     def test_apply_custom_lyrics_overrides_text_lang_duration(self) -> None:
@@ -739,6 +752,22 @@ class CustomLyricsDbTests(unittest.IsolatedAsyncioTestCase):
         row2 = await db.get_task(int(new_id))
         assert row2 is not None
         self.assertEqual(row2["custom_lyrics"], "строка1\nстрока2")
+
+    async def test_referral_bonus_and_funnel_events(self) -> None:
+        self.assertFalse(await db.register_referral(10, 10))
+        self.assertTrue(await db.register_referral(10, 20))
+        self.assertFalse(await db.register_referral(30, 20))
+        self.assertEqual(await db.get_bonus(10), 0)
+        await db.add_bonus(10, 2)
+        await db.add_bonus(10, 1)
+        self.assertEqual(await db.get_bonus(10), 3)
+        await db.log_event("start", 10, "ref_1")
+        await db.log_event("start", 20)
+        await db.log_event("song_done", 10, "ace-hf")
+        c = await db.funnel_counts()
+        self.assertEqual(c.get("start"), 2)
+        self.assertEqual(c.get("song_done"), 1)
+        self.assertEqual(c.get("referrals"), 1)
 
 
 class WebhookHandlerTests(unittest.IsolatedAsyncioTestCase):

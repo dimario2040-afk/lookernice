@@ -44,6 +44,7 @@ log = logging.getLogger("songbot.bot")
 
 _START_TS = time.time()
 _HB_TS = time.time()
+_BOT_USERNAME = ""
 router = Router()
 
 
@@ -146,6 +147,7 @@ HELP_TEXT = (
     "• <b>Свои стихи?</b> Пришли текст в личку несколькими строками (или с тегами "
     "[Куплет]/[Припев]) — спою его как есть, без переписывания.\n"
     "• К каждой песне пришлю MP3, текст и полигональное видео 🎬\n"
+    "• 🎁 Приглашай друзей: за каждого +2 песни тебе и +1 другу — кнопка «Пригласить друга» в меню.\n"
     "• /song — если хочешь выбрать всё вручную: тему, настроение, жанр, вокал.\n"
     "• В группах я иногда встреваю с комментарием, когда слышу что-то "
     "НЕУЮТНОЕ. Не обращай внимания 😬\n\n"
@@ -184,6 +186,7 @@ def _main_kb() -> InlineKeyboardMarkup:
         [
             [("🎵 Создать песню", "new")],
             [("📊 Статус", "status"), ("🎫 Квота", "quota")],
+            [("🎁 Пригласить друга", "invite")],
             [("❓ Помощь", "help")],
         ]
     )
@@ -341,12 +344,15 @@ async def _auto_song_from_text(message: Message, state: FSMContext) -> None:
             _task_kb(active["id"]),
         )
         return
+    limit = await _daily_limit(user_id)
     used = await db.count_user_tasks_today(user_id)
-    if used >= config.DAILY_LIMIT:
+    if used >= limit:
         await _send(
             message.bot,
             chat_id,
-            f"🎫 Лимит на сегодня исчерпан ({used}/{config.DAILY_LIMIT}). Возвращайся после полуночи по МСК.",
+            f"🎫 Лимит на сегодня исчерпан ({used}/{limit}). "
+            "Пригласи друга — получишь +2 песни, или возвращайся после полуночи по МСК.",
+            _share_kb(user_id),
         )
         return
     params = _infer_song_params(topic)
@@ -361,6 +367,7 @@ async def _auto_song_from_text(message: Message, state: FSMContext) -> None:
         custom_lyrics=custom_lyrics,
     )
     await state.clear()
+    await db.log_event("song", user_id, "lyrics" if custom_lyrics else "topic")
     pos = await db.queue_position(task_id)
     eta_text = await _eta_line()
     lyrics_line = "✍️ Стихи: твои (спою как есть)\n" if custom_lyrics else ""
@@ -416,13 +423,61 @@ async def _send(
         return None
 
 
-def _quota_text(used: int) -> str:
-    left = max(0, config.DAILY_LIMIT - used)
-    return (
-        f"🎫 Сегодня использовано: <b>{used}</b> из {config.DAILY_LIMIT}\n"
-        f"Осталось: <b>{left}</b>\n"
-        "Лимит сбрасывается в полночь (МСК)."
+def _bot_username() -> str:
+    return _BOT_USERNAME or "MelodyCreate_bot"
+
+
+def _ref_link(user_id: int) -> str:
+    return f"https://t.me/{_bot_username()}?start=ref_{int(user_id)}"
+
+
+def _share_kb(user_id: int, title: str = "") -> InlineKeyboardMarkup:
+    """Кнопки виральности под треком/видео: поделиться с реф-ссылкой."""
+    from urllib.parse import quote
+
+    link = _ref_link(user_id)
+    text = f"🎵 {title or 'Песня'} — сделано в @{_bot_username()}. Сделай свою!"
+    share_url = (
+        "https://t.me/share/url?url="
+        + quote(link, safe="")
+        + "&text="
+        + quote(text, safe="")
     )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🎁 Поделиться", url=share_url),
+                InlineKeyboardButton(text="🎵 Сделать свою", url=link),
+            ]
+        ]
+    )
+
+
+async def _daily_limit(user_id: int) -> int:
+    """Дневной лимит с учётом бонусов за друзей."""
+    try:
+        bonus = await db.get_bonus(user_id)
+    except Exception:  # noqa: BLE001
+        bonus = 0
+    return max(1, int(config.DAILY_LIMIT) + int(bonus))
+
+
+def _quota_text(used: int, limit: int | None = None, user_id: int = 0) -> str:
+    limit = int(limit if limit is not None else config.DAILY_LIMIT)
+    left = max(0, limit - used)
+    bonus = max(0, limit - int(config.DAILY_LIMIT))
+    lines = [
+        f"🎫 Сегодня использовано: <b>{used}</b> из {limit}",
+        f"Осталось: <b>{left}</b>",
+    ]
+    if bonus:
+        lines.append(f"🎁 Бонус за друзей: +{bonus}")
+    lines.append("Лимит сбрасывается в полночь (МСК).")
+    if user_id:
+        lines.append(
+            f'Приглашай друзей: +2 песни тебе и +1 другу → <a href="{_ref_link(user_id)}">моя ссылка</a>'
+        )
+    return "\n".join(lines)
 
 
 def _fmt_wait(seconds: float) -> str:
@@ -534,11 +589,12 @@ async def _start_form(
         else:
             await _send(bot, chat_id, text, _task_kb(active["id"]))
         return
+    limit = await _daily_limit(user_id)
     used = await db.count_user_tasks_today(user_id)
-    if used >= config.DAILY_LIMIT:
+    if used >= limit:
         text = (
-            f"🎫 Лимит на сегодня исчерпан ({used}/{config.DAILY_LIMIT}).\n"
-            "Возвращайся после полуночи по МСК — снова будет бесплатно."
+            f"🎫 Лимит на сегодня исчерпан ({used}/{limit}).\n"
+            "Пригласи друга (+2 песни) или возвращайся после полуночи по МСК — снова будет бесплатно."
         )
         if edit_message is not None:
             await edit_message.edit_text(text)
@@ -585,15 +641,46 @@ async def _draft(state: FSMContext) -> dict[str, Any]:
 @router.message(CommandStart())
 async def on_start(message: Message, state: FSMContext) -> None:
     await state.clear()
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    parts = (message.text or "").split(maxsplit=1)
+    payload = parts[1].strip() if len(parts) > 1 else ""
+    await db.log_event("start", user_id, payload[:40])
+    bonus_note = ""
+    if payload.startswith("ref_"):
+        try:
+            inviter_id = int(payload[4:])
+        except ValueError:
+            inviter_id = 0
+        if (
+            inviter_id
+            and inviter_id != user_id
+            and await db.register_referral(inviter_id, user_id)
+        ):
+            await db.add_bonus(inviter_id, 2)
+            await db.add_bonus(user_id, 1)
+            await db.log_event("referral", user_id, str(inviter_id))
+            bonus_note = "🎁 Ты пришёл по приглашению — <b>+1 песня</b> к лимиту!\n\n"
+            try:
+                await message.bot.send_message(
+                    inviter_id,
+                    "🎉 По твоей ссылке пришёл друг — <b>+2 песни</b> к дневному лимиту!",
+                    parse_mode="HTML",
+                )
+            except Exception:  # noqa: BLE001
+                pass
     name = _esc(message.from_user.first_name or "друг")
+    limit = await _daily_limit(user_id)
     await _send(
         message.bot,
         message.chat.id,
         f"Привет, <b>{name}</b>! 👋\n\n"
+        f"{bonus_note}"
         "Я сочиняю песни по твоему запросу: ты пишешь тему, я присылаю готовый трек "
-        "с обложкой и текстом. <b>Полностью бесплатно.</b>\n\n"
+        "с обложкой, текстом и полигональным клипом. <b>Полностью бесплатно.</b>\n\n"
         "Просто напиши тему сообщением — сразу возьму в работу. Или /song — "
-        f"выбрать настроение, жанр и вокал вручную. Лимит — {config.DAILY_LIMIT} песен в день.\n"
+        f"выбрать настроение, жанр и вокал вручную. Лимит — {limit} песен в день.\n"
         "Готовые стихи? Пришли их несколькими строками — спою как есть.",
         _main_kb(),
     )
@@ -628,8 +715,12 @@ async def on_status(message: Message) -> None:
 
 @router.message(Command("quota"))
 async def on_quota(message: Message) -> None:
-    used = await db.count_user_tasks_today(message.from_user.id)
-    await _send(message.bot, message.chat.id, _quota_text(used))
+    if not message.from_user:
+        return
+    uid = message.from_user.id
+    limit = await _daily_limit(uid)
+    used = await db.count_user_tasks_today(uid)
+    await _send(message.bot, message.chat.id, _quota_text(used, limit, uid), _main_kb())
 
 
 @router.message(Command("cancel"))
@@ -673,6 +764,30 @@ async def on_stats(message: Message) -> None:
     await _send(message.bot, message.chat.id, "\n".join(lines))
 
 
+@router.message(Command("funnel"))
+async def on_funnel(message: Message) -> None:
+    """Админская сводка воронки (рефералка/шаринг/генерации)."""
+    if not message.from_user or message.from_user.id not in config.ADMIN_IDS:
+        await _send(message.bot, message.chat.id, "Эта команда только для админа.")
+        return
+    c = await db.funnel_counts()
+    starts = c.get("start", 0)
+    done = c.get("song_done", 0)
+    lines = [
+        "🧲 <b>Воронка SongBot</b>",
+        f"👋 Стартов бота: {starts}",
+        f"🎵 Заказов песен: {c.get('song', 0)}",
+        f"✅ Готово треков: {done}",
+        f"🎬 Видео отправлено: {c.get('video', 0)}",
+        f"⏳ Отложено: {c.get('deferred', 0)}",
+        f"👥 Рефералов: {c.get('referrals', 0)}",
+        f"🙋 Уникальных заказчиков: {c.get('unique_users', 0)}",
+    ]
+    if starts and done:
+        lines.append(f"🔁 Конверсия старт→трек: {round(done / starts * 100)}%")
+    await _send(message.bot, message.chat.id, "\n".join(lines))
+
+
 # ------------------------------------------------------------------------ FSM
 
 
@@ -709,13 +824,15 @@ async def on_topic(message: Message, state: FSMContext) -> None:
             f"⏳ Уже есть задача #{active['id']} в работе. /status — подробнее, /cancel — отменить.",
         )
         return
+    limit = await _daily_limit(message.from_user.id)
     used = await db.count_user_tasks_today(message.from_user.id)
-    if used >= config.DAILY_LIMIT:
+    if used >= limit:
         await state.clear()
         await _send(
             message.bot,
             message.chat.id,
-            f"🎫 Лимит на сегодня исчерпан ({used}/{config.DAILY_LIMIT}).",
+            f"🎫 Лимит на сегодня исчерпан ({used}/{limit}). Пригласи друга (+2 песни) или возвращайся после полуночи по МСК.",
+            _share_kb(message.from_user.id),
         )
         return
 
@@ -835,11 +952,16 @@ async def cb_go(cb: CallbackQuery, state: FSMContext) -> None:
         )
         await state.clear()
         return
+    limit = await _daily_limit(user_id)
     used = await db.count_user_tasks_today(user_id)
-    if used >= config.DAILY_LIMIT:
+    if used >= limit:
         await cb.answer()
         await state.clear()
-        await _guarded_edit(cb, f"🎫 Лимит на сегодня исчерпан ({used}/{config.DAILY_LIMIT}).")
+        await _guarded_edit(
+            cb,
+            f"🎫 Лимит на сегодня исчерпан ({used}/{limit}). Пригласи друга (+2 песни) или возвращайся после полуночи по МСК.",
+            _share_kb(user_id),
+        )
         return
     task_id = await db.create_task(
         user_id=user_id,
@@ -851,6 +973,7 @@ async def cb_go(cb: CallbackQuery, state: FSMContext) -> None:
         sid=uuid.uuid4().hex[:12],
     )
     await state.clear()
+    await db.log_event("song", user_id, "form")
     pos = await db.queue_position(task_id)
     await cb.answer("Принято!")
     eta_text = await _eta_line()
@@ -899,8 +1022,33 @@ async def cb_quota(cb: CallbackQuery) -> None:
     await cb.answer()
     if not cb.from_user:
         return
+    limit = await _daily_limit(cb.from_user.id)
     used = await db.count_user_tasks_today(cb.from_user.id)
-    await _guarded_edit(cb, _quota_text(used), _main_kb())
+    await _guarded_edit(cb, _quota_text(used, limit, cb.from_user.id), _main_kb())
+
+
+@router.callback_query(F.data == "invite")
+async def cb_invite(cb: CallbackQuery) -> None:
+    """Кнопка «Пригласить друга» — реф-ссылка + шаринг."""
+    await cb.answer()
+    if not cb.from_user:
+        return
+    uid = cb.from_user.id
+    bonus = await db.get_bonus(uid)
+    link = _ref_link(uid)
+    try:
+        await cb.message.answer(
+            "🎁 <b>Приглашай друзей — получай бонусные песни!</b>\n\n"
+            "За каждого друга, который запустит бота по твоей ссылке:\n"
+            "• тебе <b>+2 песни</b> к дневному лимиту\n"
+            "• другу <b>+1 песня</b>\n\n"
+            f"Твоя ссылка:\n<code>{_esc(link)}</code>\n"
+            f"Уже заработано бонусов: <b>+{bonus}</b>",
+            reply_markup=_share_kb(uid, "SongBot"),
+            parse_mode="HTML",
+        )
+    except Exception:  # noqa: BLE001
+        log.warning("cb_invite: не удалось отправить", exc_info=True)
 
 
 @router.callback_query(F.data.startswith("abort:"))
@@ -1149,6 +1297,7 @@ async def process_task(bot: Bot, task: dict[str, Any]) -> None:
                 not_before = time.time() + exc.eta_seconds
                 await db.defer_task(task_id, not_before, note=exc.reason)
                 await _defer_remote(task, not_before)
+                await db.log_event("deferred", user_id)
                 await _send(
                     bot,
                     chat_id,
@@ -1201,12 +1350,14 @@ async def process_task(bot: Bot, task: dict[str, Any]) -> None:
         caption = (
             f"🎵 <b>{_esc(plan.title)}</b>\n"
             f"🎚 {_esc(plan.style)}\n"
-            f"🤖 {_esc(provider_label)}"
+            f"🤖 {_esc(provider_label)}\n"
+            f"💚 @{_esc(_bot_username())}"
         )
         filename = _filename(plan.title, ext)
         audio_file = BufferedInputFile(audio, filename=filename)
         sent = False
         thumb_file = BufferedInputFile(thumb, filename="cover.jpg") if thumb else None
+        share_kb = _share_kb(user_id, plan.title)
         try:
             await bot.send_audio(
                 chat_id,
@@ -1216,6 +1367,7 @@ async def process_task(bot: Bot, task: dict[str, Any]) -> None:
                 caption=caption,
                 parse_mode="HTML",
                 thumbnail=thumb_file,
+                reply_markup=share_kb,
             )
             sent = True
         except TelegramBadRequest as exc:
@@ -1228,6 +1380,7 @@ async def process_task(bot: Bot, task: dict[str, Any]) -> None:
                     performer="SongBot",
                     caption=caption,
                     parse_mode="HTML",
+                    reply_markup=share_kb,
                 )
                 sent = True
             except TelegramAPIError as exc2:
@@ -1262,11 +1415,14 @@ async def process_task(bot: Bot, task: dict[str, Any]) -> None:
                     ),
                     caption=(
                         f"🎬 <b>{_esc(plan.title)}</b>\n"
-                        f"🟣 Полигональное видео · {_esc(plan.style)}"
+                        f"🟣 Полигональное видео · {_esc(plan.style)}\n"
+                        f"💚 @{_esc(_bot_username())}"
                     ),
                     parse_mode="HTML",
                     supports_streaming=True,
+                    reply_markup=_share_kb(user_id, plan.title),
                 )
+                await db.log_event("video", user_id, provider)
             except Exception:  # noqa: BLE001
                 log.warning(
                     "Задача #%s: полигональное видео не получилось",
@@ -1275,6 +1431,7 @@ async def process_task(bot: Bot, task: dict[str, Any]) -> None:
                 )
 
         await db.finish_task(task_id, "done", provider=provider)
+        await db.log_event("song_done", user_id, provider)
         log.info("Задача #%s: готово (%s, %d КБ)", task_id, provider, len(audio) // 1024)
     except TaskCancelled:
         await db.finish_task(task_id, "cancelled")
@@ -1391,6 +1548,13 @@ class DedupeWebhookHandler(SimpleRequestHandler):
 
 
 async def _setup_bot(bot: Bot) -> None:
+    global _BOT_USERNAME
+    try:
+        me = await bot.get_me()
+        _BOT_USERNAME = getattr(me, "username", "") or ""
+        log.info("Бот: @%s", _BOT_USERNAME)
+    except Exception:  # noqa: BLE001
+        log.warning("get_me не удался", exc_info=True)
     try:
         from aiogram.types import BotCommand
 
