@@ -13,7 +13,7 @@
 | ПК пользователя — **выключен**, когда он отдыхает | Никаких зависимостей от домашней машины. Всё поколение — в облаке |
 | Бюджет **0 ₽** | Render Free (бот, спит), Modal Starter (**$30/мес бесплатных compute-кредитов**, serverless GPU, scale-to-zero), Cloudflare Free (Workers/D1/R2/Pages), GitHub Actions, Telegram Bot API, бесплатные LLM-ключи, `SUNO_COOKIE` |
 | Render/Fly Free **без GPU** | ACE-Step на них не запустить. CPU-инстанс Render (0.1 CPU/512MB) годится только для бота/очереди/оркестратора |
-| Нужен вокал на русском | ACE-Step 1.5 (2B turbo + LM 0.6B) на GPU-платформе с оплатой за секунды |
+| Нужен вокал на русском | ACE-Step 1.5 (XL 4B turbo BF16, DiT-only без LM) на Modal CPU 16 ядер / 32 ГБ, оплата из $30/мес кредитов |
 
 ---
 
@@ -30,7 +30,7 @@ Telegram user
 │            ace_caption (англ. описание для ACE-Step), duration         │
 │                                                                        │
 │  Router (водопад по здоровью/цене/качеству):                          │
-│   1. ACE-Step 1.5 на Modal (GPU L4/T4, serverless, scale-to-zero)      │
+│   1. ACE-Step 1.5 на Modal (CPU 16 ядер, serverless, scale-to-zero)    │
 │   2. Suno (cookie-пул, если жив)                                       │
 │   3. HF MusicGen (если HF_TOKEN)                                       │
 │   4. local_synth 8-бит (мгновенно, всегда)                             │
@@ -38,8 +38,8 @@ Telegram user
                 │ HTTPS (Bearer ACESTEP_TOKEN)
                 ▼
 ┌──────────────────────── Modal Starter: $30/мес free ───────────────────┐
-│  Serverless GPU (L4 24GB / T4 16GB), платим только за секунды работы   │
-│  ACE-Step 1.5: acestep-v15-turbo + acestep-5Hz-lm-0.6B                 │
+│  Serverless CPU (16 ядер / 32 ГБ RAM), платим только за секунды работы │
+│  ACE-Step 1.5: acestep-v15-xl-turbo (DiT-only, LLM-планнер снаружи)     │
 │  модели лежат на Modal Volume /models (скачиваются один раз)           │
 │  нет запросов → контейнер спит (scale-to-zero) → $0 в простое          │
 │  API: POST /generate {caption, lyrics, bpm, duration, language, ...}   │
@@ -124,7 +124,7 @@ LLM возвращает `SongPlan` + поля:
 ## 5. Во что развивать за 0 ₽ (по фазам)
 
 ### Фаза 0 — MVP «свой вокал в облаке» (сейчас)
-- Modal-приложение ACE-Step 1.5 (L4/T4, Volume с моделями).
+- Modal-приложение ACE-Step 1.5 (CPU 16 ядер/32 ГБ, Volume с моделями, XL 4B turbo).
 - `songbot/providers/ace.py` + расширение `SongPlan` + роутер.
 - Прописать `ACESTEP_API_URL`/`ACESTEP_TOKEN` (или `ACESTEP_API_KEY`) на Render,
   задеплоить, проверить русскую песню через бота/API.
@@ -182,8 +182,11 @@ LLM возвращает `SongPlan` + поля:
   генераций/секунд в `/stats`).
 - **Холодный старт**: первый запрос после простоя дольше (загрузка модели с
   Volume); можно держать `min_containers=0` (дёшево) или 1 на короткое время.
-- **Качество**: 2B turbo — компромисс; на L4 24GB можно попробовать XL turbo
-  (4B, ≥12GB VRAM) при желании, следя за кредитами.
+- **Качество**: основная модель — XL 4B turbo BF16 (`acestep-v15-xl-turbo`,
+  ~10 ГБ) на CPU; 60-секундная песня ~4–5 минут с учётом ленивой загрузки,
+  хорошо укладывается в `ACESTEP_TIMEOUT=1500`. 2B `acestep-v15-turbo`
+  остаётся в Volume как запасная. Если появится карта — тот же XL на L4
+  работает в разы быстрее (вернуть `gpu="L4"` в `ace_modal.py`).
 - **Права**: ACE-Step 1.5 — MIT; тексты песен генерит LLM — модерация уже есть.
 - **Аккаунты**: регистрация Modal/бесплатных сервисов — ручной шаг пользователя
   (нужен логин/подтверждение).

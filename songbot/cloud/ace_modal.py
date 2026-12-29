@@ -1,4 +1,4 @@
-"""Деплой ACE-Step 1.5 на Modal как serverless GPU-приложение (scale-to-zero).
+"""Деплой ACE-Step 1.5 на Modal как serverless CPU-приложение (scale-to-zero).
 
 Файл содержит две функции Modal:
 - ``download_models`` — одноразово скачивает веса ACE-Step 1.5 в Volume
@@ -22,8 +22,8 @@
   ``POST /release_task``, поэтому uvicorn открывает порт быстро и укладывается
   в ``startup_timeout`` веб-сервера.
 
-Стоимость: CPU 16 ядер + 32 ГБ RAM ≈ $1/ч из $30/мес бесплатных кредитов,
-scale-to-zero (scale-to-zero: $0 в простое). 60-секундная песня ~3–4.5 мин.
+Стоимость: CPU 16 ядер + 32 ГБ RAM ≈ $1.01/ч из $30/мес бесплатных кредитов,
+scale-to-zero ($0 в простое). 60-секундная песня на XL ~4–5 мин.
 """
 from __future__ import annotations
 
@@ -51,8 +51,8 @@ API_PORT = 8001
 
 app = modal.App(APP_NAME)
 
-# Volume с весами (~11.5 ГБ: DiT turbo 4.8 ГБ, LM 1.7B 3.7 ГБ из main-репо,
-# text encoder 1.2 ГБ, VAE 0.34 ГБ, LM 0.6B 1.33 ГБ).
+# Volume с весами (~21.5 ГБ: DiT 2B turbo 4.8 ГБ, LM 1.7B 3.7 ГБ из main-репо,
+# text encoder 1.2 ГБ, VAE 0.34 ГБ, LM 0.6B 1.33 ГБ, XL 4B turbo BF16 ~10 ГБ).
 models_vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 
 # Образ: Debian slim + Python 3.12 (Linux x86_64). Клонируем ACE-Step 1.5,
@@ -141,7 +141,7 @@ def _ensure_checkpoints_link() -> None:
 
 @app.function(
     image=image,
-    timeout=7200,  # 2 часа на скачивание ~11.5 ГБ
+    timeout=7200,  # 2 часа на скачивание ~21.5 ГБ (main + LM + XL BF16)
     cpu=4,
     memory=8192,
     volumes={MODELS_DIR: models_vol},
@@ -166,7 +166,8 @@ def download_models() -> None:
     if not ok:
         raise RuntimeError(f"Не удалось скачать основную модель ACE-Step: {msg}")
 
-    # Лёгкая LM-модель 0.6B под L4 (используется в API_ENV).
+    # Лёгкая LM-модель 0.6B (в API_ENV прописана, но в CPU-режиме отключена
+    # через ACESTEP_INIT_LLM=false; оставлена на случай GPU-режима).
     ok, msg = download_submodel("acestep-5Hz-lm-0.6B", checkpoints)
     print(f"[download_models] lm 0.6B: success={ok} msg={msg}", flush=True)
     if not ok:
