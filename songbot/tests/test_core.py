@@ -492,5 +492,22 @@ class WorkerFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.audios, [])
 
 
+class BotDiagTests(unittest.TestCase):
+    def test_seconds_since_handles_datetime_and_int(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        from songbot import bot as songbot_bot
+
+        now = datetime.now(timezone.utc)
+        age = songbot_bot._seconds_since(now - timedelta(seconds=120))
+        self.assertGreaterEqual(age, 118)
+        self.assertLessEqual(age, 125)
+        age_int = songbot_bot._seconds_since(time.time() - 60)
+        self.assertGreaterEqual(age_int, 58)
+        self.assertEqual(songbot_bot._seconds_since(None), 0)
+        self.assertEqual(songbot_bot._seconds_since(0), 0)
+        self.assertEqual(songbot_bot._seconds_since("мусор"), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

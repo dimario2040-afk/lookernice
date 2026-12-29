@@ -59,6 +59,17 @@ async def _heartbeat_loop() -> None:
 _TG_WEBHOOK: dict[str, Any] = {}
 
 
+def _seconds_since(value: Any) -> int:
+    """Возраст timestamp из Telegram: aiogram отдаёт datetime или int."""
+    if not value:
+        return 0
+    try:
+        ts = value.timestamp() if hasattr(value, "timestamp") else float(value)
+        return int(max(0.0, time.time() - ts))
+    except (TypeError, ValueError, OSError):
+        return 0
+
+
 async def _tg_diag_loop(bot: Bot) -> None:
     """Раз в 5 минут спрашивает Telegram о состоянии webhook (для /healthz)."""
     while True:
@@ -70,11 +81,7 @@ async def _tg_diag_loop(bot: Bot) -> None:
                     "url": info.url or "",
                     "pending": int(info.pending_update_count or 0),
                     "last_error": (info.last_error_message or "")[:120],
-                    "last_error_age": (
-                        round(time.time() - float(info.last_error_date), 0)
-                        if info.last_error_date
-                        else 0
-                    ),
+                    "last_error_age": _seconds_since(info.last_error_date),
                 }
             )
         except Exception:  # noqa: BLE001
