@@ -36,6 +36,10 @@ log = logging.getLogger("songbot.pipeline")
 # Cooldown провайдеров: имя -> monotonic-время, до которого не пробуем.
 _cooldowns: dict[str, float] = {}
 
+# Suno вернул auth-ошибку (протух/неполный cookie): до перезапуска процесса
+# не считаем его реальным вариантом для ETA (иначе будили бы Render впустую).
+_suno_dead = False
+
 
 class VocalRetry(Exception):
     """Вокальный генератор временно недоступен — задачу нужно повторить позже.
@@ -68,7 +72,9 @@ def _set_cooldown(name: str, seconds: float) -> None:
 
 def reset_cooldowns() -> None:
     """Сброс cooldown'ов (для тестов/диагностики)."""
+    global _suno_dead
     _cooldowns.clear()
+    _suno_dead = False
 
 
 def _ace_cfg() -> bool:
@@ -118,7 +124,7 @@ async def vocal_wait_eta() -> float:
             ready = True
         else:
             etas.append(eta)
-    if _suno_cfg():
+    if _suno_cfg() and not _suno_dead:
         until = _cooldowns.get("suno", 0.0) - now
         if until > 0:
             etas.append(until)
@@ -177,6 +183,8 @@ async def generate_song(
     Если вокальные генераторы настроены, но недоступны — бросает VocalRetry.
     """
     errors: list[str] = []
+
+    global _suno_dead
 
     async def cancelled() -> bool:
         return bool(cancel_check is not None and await cancel_check())
@@ -250,13 +258,19 @@ async def generate_song(
             except ProviderError as exc:
                 # Аккаунт уже получил kind-based cooldown в БД; общий cooldown
                 # ставим по ближайшему освобождению пула (не долбить мёртвый cookie).
+                err_text = str(exc)
+                if "auth" in err_text.lower():
+                    _suno_dead = True
                 try:
                     remaining = await db.suno_next_available()
                 except Exception:  # noqa: BLE001
                     remaining = None
                 wait = remaining if (remaining is not None and remaining > 0) else 120.0
-                _set_cooldown("suno", min(max(120.0, float(wait)), 6 * 3600.0))
-                errors.append(str(exc))
+                wait = max(120.0, float(wait))
+                if "auth" in err_text.lower():
+                    wait = max(wait, float(getattr(config, "SUNO_COOLDOWN_AUTH", 6 * 3600)))
+                _set_cooldown("suno", min(wait, 24 * 3600.0))
+                errors.append(err_text)
                 log.warning("Suno не смог: %s", exc)
         else:
             log.info("Suno пропущен: нет доступных аккаунтов (%s) или cooldown", summary)

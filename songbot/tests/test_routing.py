@@ -177,6 +177,27 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
                 await pipeline.generate_song(self.plan)
         self.assertGreater(ctx.exception.eta_seconds, 500)
 
+    async def test_suno_auth_error_does_not_shorten_quota_eta(self) -> None:
+        config.ACESTEP_HF_ENABLED = True
+        config.ACESTEP_API_URL = ""
+        for space in config.ACESTEP_HF_SPACES:
+            ace_hf._cooldown_space(space, 30000)
+        old_cookie = config.SUNO_COOKIE
+        config.SUNO_COOKIE = "__client=dead"
+        try:
+            await db.sync_suno_accounts()
+
+            async def auth_fail(**kwargs):  # noqa: ANN003
+                raise ProviderError("suno: 401 no __client (auth)")
+
+            with patch.object(pipeline.suno, "generate_via_pool", auth_fail):
+                with self.assertRaises(pipeline.VocalRetry) as ctx:
+                    await pipeline.generate_song(self.plan)
+            # ETA — точный сброс квоты ZeroGPU (~30000с), а не 6ч cooldown Suno.
+            self.assertGreater(ctx.exception.eta_seconds, 25000)
+        finally:
+            config.SUNO_COOKIE = old_cookie
+
     async def test_vocal_wait_eta_zero_when_ready(self) -> None:
         config.ACESTEP_HF_ENABLED = True
         config.ACESTEP_API_URL = ""
