@@ -410,6 +410,23 @@ def _msk_clock(eta_seconds: float) -> str:
     return f"{target.strftime('%d.%m в %H:%M')} МСК"
 
 
+def _humanize_reason(reason: str) -> str:
+    """Техническую причину отказа вокала → короткая человеческая строка."""
+    text = (reason or "").strip()
+    low = text.lower()
+    if "квота zerogpu" in low or "zerogpu quota" in low:
+        return "бесплатная квота GPU (ZeroGPU) исчерпана до сброса"
+    if "suno" in low and ("auth" in low or "__client" in low):
+        return "Suno-cookie недействителен (нужен свежий)"
+    if "suno" in low:
+        return "Suno временно недоступен"
+    if "ace-hf" in low or "ace-step hf" in low:
+        return "ACE-Step (HF Space) временно недоступен"
+    if "ace-step" in low:
+        return "ACE-Step API временно недоступен"
+    return text[:200] or "вокальный генератор временно недоступен"
+
+
 async def _eta_line() -> str:
     """Строка про ожидание для ответа «принял задачу»."""
     try:
@@ -1051,13 +1068,15 @@ async def process_task(bot: Bot, task: dict[str, Any]) -> None:
             result = await pipeline.generate_song(plan, cancel_check=lambda: db.is_cancel_requested(task_id))
         except pipeline.VocalRetry as exc:
             elapsed = time.time() - float(task.get("created_at") or time.time())
-            max_wait = float(getattr(config, "VOCAL_MAX_WAIT_HOURS", 24)) * 3600.0
+            max_wait = float(getattr(config, "VOCAL_MAX_WAIT_HOURS", 36)) * 3600.0
+            reason_human = _humanize_reason(exc.reason)
             if elapsed + exc.eta_seconds > max_wait:
                 # Ждём уже дольше лимита — отдаём демо-версию с честным пояснением.
                 await _send(
                     bot,
                     chat_id,
-                    f"⏳ Вокал-генератор так и не освободился (ещё ждать {_fmt_wait(exc.eta_seconds)}). "
+                    f"⏳ Вокал-генератор недоступен ({_esc(reason_human)}), "
+                    f"ждать ещё {_fmt_wait(exc.eta_seconds)} — дольше положенного. "
                     "Отдаю демо-инструментал, чтобы не томить.",
                 )
                 result = await pipeline.generate_song(
@@ -1073,7 +1092,7 @@ async def process_task(bot: Bot, task: dict[str, Any]) -> None:
                     bot,
                     chat_id,
                     "⏳ <b>Вокал-генератор сейчас недоступен.</b>\n"
-                    f"Причина: <code>{_esc(exc.reason[:200])}</code>\n"
+                    f"Причина: {_esc(reason_human)}\n"
                     f"Повторю попытку через {_fmt_wait(exc.eta_seconds)} "
                     f"(≈ {_msk_clock(exc.eta_seconds)}).\n"
                     "Задача остаётся в очереди — как только получится, пришлю песню.\n"

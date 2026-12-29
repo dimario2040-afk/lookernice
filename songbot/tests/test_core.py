@@ -602,6 +602,23 @@ class BotDiagTests(unittest.TestCase):
         self.assertIn("д", songbot_bot._fmt_wait(26 * 3600))
         self.assertIn("МСК", songbot_bot._msk_clock(3600))
 
+    def test_humanize_reason(self) -> None:
+        from songbot import bot as songbot_bot
+
+        self.assertIn(
+            "ZeroGPU",
+            songbot_bot._humanize_reason(
+                "ace-hf: квота ZeroGPU исчерпана (You have exceeded your ZeroGPU quota)"
+            ),
+        )
+        self.assertIn(
+            "Suno-cookie",
+            songbot_bot._humanize_reason("suno: все попытки не удались (abc:auth)"),
+        )
+        self.assertEqual(
+            songbot_bot._humanize_reason(""), "вокальный генератор временно недоступен"
+        )
+
 
 class WebhookHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:

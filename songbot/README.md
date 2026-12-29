@@ -243,7 +243,7 @@ gradio-приложения ACE-Step 1.5 (XL 4B turbo) на Hugging Face.
 | `ACESTEP_HF_COOLDOWN` / `ACESTEP_HF_QUOTA_COOLDOWN` | `1800` / `3600` | cooldown Space после ошибки / всей квоты ZeroGPU (сек) |
 | `SONGBOT_VOCAL_WAIT` | `1` | `1` = ждать вокал (повторять попытки позже), а не сразу отдавать демо |
 | `SONGBOT_VOCAL_POLL_SECONDS` | `1800` | период повтора, если точный срок освобождения неизвестен |
-| `SONGBOT_VOCAL_MAX_WAIT_HOURS` | `24` | максимум ожидания вокала; после — демо-фолбэк с пояснением |
+| `SONGBOT_VOCAL_MAX_WAIT_HOURS` | `36` | максимум ожидания вокала; после — демо-фолбэк с пояснением |
 | `SONGBOT_ROUTER_URL` | — | URL Cloudflare Worker для отложенных задач (`/defer` + cron-пробуждение) |
 | `HF_TOKEN` | — | бесплатный токен Hugging Face для MusicGen |
 | `HF_MUSIC_MODELS` / `HF_TIMEOUT` | `facebook/musicgen-small,facebook/musicgen-medium` / `150` | HF MusicGen |

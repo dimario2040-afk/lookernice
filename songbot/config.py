@@ -152,7 +152,9 @@ ACESTEP_HF_QUOTA_COOLDOWN = max(60, _int("ACESTEP_HF_QUOTA_COOLDOWN", 3600))
 # пока не получится вокал или не выйдет срок ожидания. Пользователю пишем ETA.
 VOCAL_WAIT_ENABLED = _env("SONGBOT_VOCAL_WAIT", "1").lower() in ("1", "true", "yes", "on")
 VOCAL_POLL_SECONDS = max(60, _int("SONGBOT_VOCAL_POLL_SECONDS", 1800))
-VOCAL_MAX_WAIT_HOURS = max(1, _int("SONGBOT_VOCAL_MAX_WAIT_HOURS", 24))
+# ZeroGPU-квота сбрасывается через 24ч после первого запроса — берём запас,
+# чтобы полные сутки ожидания откладывались, а не сразу уходили в демо.
+VOCAL_MAX_WAIT_HOURS = max(1, _int("SONGBOT_VOCAL_MAX_WAIT_HOURS", 36))
 # URL Cloudflare-воркера: через него отложенные задачи (/defer) хранятся в KV,
 # а cron воркера будит Render в срок (SQLite на Render эфемерный и теряется во сне).
 ROUTER_URL = (_env("SONGBOT_ROUTER_URL") or _env("CLOUDFLARE_WORKER_URL")).rstrip("/")
