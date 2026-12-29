@@ -30,7 +30,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     started_at REAL NOT NULL DEFAULT 0,
-    finished_at REAL NOT NULL DEFAULT 0
+    finished_at REAL NOT NULL DEFAULT 0,
+    not_before REAL NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    sid TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(user_id, created_at);
@@ -61,7 +64,24 @@ async def init_db(path: str | None = None) -> None:
     _db = await aiosqlite.connect(path or config.DB_PATH)
     _db.row_factory = aiosqlite.Row
     await _db.executescript(_SCHEMA)
+    await _migrate(_db)
     await _db.commit()
+
+
+async def _migrate(conn: aiosqlite.Connection) -> None:
+    """Догоняющие миграции для старых БД (эффективный Render-диск)."""
+    async with conn.execute("PRAGMA table_info(tasks)") as cur:
+        cols = {row[1] for row in await cur.fetchall()}
+    for name, ddl in (
+        ("not_before", "REAL NOT NULL DEFAULT 0"),
+        ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("sid", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if name not in cols:
+            await conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {ddl}")
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(status, not_before, id)"
+    )
 
 
 async def close_db() -> None:
@@ -133,9 +153,24 @@ async def active_tasks_count() -> int:
     return int(rows[0]["n"]) if rows else 0
 
 
-async def queue_position(task_id: int) -> int:
+async def runnable_tasks_count(now: float | None = None) -> int:
+    """Задачи, ради которых стоит не давать Render заснуть: в работе или
+    готовые стартовать прямо сейчас (отложенные pending с not_before в будущем
+    не считаются — их разбудит Worker по расписанию)."""
+    now = time.time() if now is None else now
     rows = await _fetchall(
-        "SELECT COUNT(*) AS n FROM tasks WHERE status='pending' AND id<=?", (task_id,)
+        "SELECT COUNT(*) AS n FROM tasks WHERE status='processing' "
+        "OR (status='pending' AND not_before<=?)",
+        (now,),
+    )
+    return int(rows[0]["n"]) if rows else 0
+
+
+async def queue_position(task_id: int, now: float | None = None) -> int:
+    now = time.time() if now is None else now
+    rows = await _fetchall(
+        "SELECT COUNT(*) AS n FROM tasks WHERE status='pending' AND not_before<=? AND id<=?",
+        (now, task_id),
     )
     return int(rows[0]["n"]) if rows else 0
 
@@ -147,11 +182,62 @@ async def create_task(
     mood: str,
     genre: str,
     vocal: str,
+    *,
+    sid: str = "",
 ) -> int:
     cur = await _conn().execute(
-        "INSERT INTO tasks (user_id, chat_id, topic, mood, genre, vocal, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (user_id, chat_id, topic, mood, genre, vocal, time.time()),
+        "INSERT INTO tasks (user_id, chat_id, topic, mood, genre, vocal, created_at, sid) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (user_id, chat_id, topic, mood, genre, vocal, time.time(), sid[:64]),
+    )
+    await _conn().commit()
+    return int(cur.lastrowid)
+
+
+async def defer_task(task_id: int, not_before: float, note: str = "") -> int:
+    """Отложить задачу: pending с not_before (эпоха) + счётчик попыток."""
+    cur = await _conn().execute(
+        "UPDATE tasks SET status='pending', started_at=0, not_before=?, "
+        "attempts=attempts+1, error=? WHERE id=?",
+        (float(not_before), note[:500], task_id),
+    )
+    await _conn().commit()
+    return int(cur.rowcount or 0)
+
+
+async def add_resumed_task(
+    *,
+    sid: str,
+    user_id: int,
+    chat_id: int,
+    topic: str,
+    mood: str,
+    genre: str,
+    vocal: str,
+    created_at: float = 0.0,
+) -> int | None:
+    """Вернуть отложенную задачу из Worker'а в локальную БД (после пробуждения).
+
+    Если задача с тем же sid уже есть — не дублируем (None).
+    """
+    sid = (sid or "")[:64]
+    if sid:
+        rows = await _fetchall("SELECT id FROM tasks WHERE sid=? LIMIT 1", (sid,))
+        if rows:
+            return None
+    cur = await _conn().execute(
+        "INSERT INTO tasks (user_id, chat_id, topic, mood, genre, vocal, created_at, sid) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            int(user_id),
+            int(chat_id),
+            str(topic)[: config.MAX_TOPIC_LEN],
+            str(mood or "auto"),
+            str(genre or "auto"),
+            str(vocal or "auto"),
+            float(created_at or time.time()),
+            sid,
+        ),
     )
     await _conn().commit()
     return int(cur.lastrowid)
@@ -184,9 +270,11 @@ async def is_cancel_requested(task_id: int) -> bool:
 
 
 async def claim_next_task() -> dict[str, Any] | None:
-    """Атомарно берёт старейшую pending-задачу (один воркер, но на всякий случай)."""
+    """Атомарно берёт старейшую готовую pending-задачу (not_before <= now)."""
+    now = time.time()
     row = await _fetchone(
-        "SELECT * FROM tasks WHERE status='pending' ORDER BY id ASC LIMIT 1"
+        "SELECT * FROM tasks WHERE status='pending' AND not_before<=? ORDER BY id ASC LIMIT 1",
+        (now,),
     )
     if not row:
         return None
@@ -203,7 +291,8 @@ async def claim_next_task() -> dict[str, Any] | None:
 async def requeue_stale_tasks() -> int:
     """После рестарта процесса задачи, зависшие в processing, возвращаем в очередь."""
     cur = await _conn().execute(
-        "UPDATE tasks SET status='pending', started_at=0 WHERE status='processing'"
+        "UPDATE tasks SET status='pending', started_at=0, not_before=0 "
+        "WHERE status='processing'"
     )
     await _conn().commit()
     return int(cur.rowcount or 0)
@@ -392,6 +481,20 @@ async def suno_pool_summary(now: float | None = None) -> dict[str, Any]:
         "available": available,
         "cooling": max(0, active - available),
     }
+
+
+async def suno_next_available(now: float | None = None) -> float | None:
+    """Секунд до ближайшего освобождения активного Suno-аккаунта.
+
+    None — активных аккаунтов нет вовсе; 0 — есть готовый прямо сейчас.
+    """
+    now = time.time() if now is None else now
+    rows = await _fetchall(
+        "SELECT MIN(cooldown_until) AS ts FROM suno_accounts WHERE active=1"
+    )
+    if not rows or rows[0]["ts"] is None:
+        return None
+    return max(0.0, float(rows[0]["ts"]) - now)
 
 
 # ------------------------------------------------------------------ helpers

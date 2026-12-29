@@ -343,6 +343,47 @@ class DbTests(unittest.IsolatedAsyncioTestCase):
         # После очистки тот же update_id снова считается новым.
         self.assertTrue(await db.mark_update_seen(100500))
 
+    async def test_defer_task_and_resume(self) -> None:
+        uid = 444
+        tid = await db.create_task(uid, uid, "кот", "fun", "pop", "male", sid="sid-1")
+        future = time.time() + 3600
+        await db.defer_task(tid, future, note="ждём квоту")
+        row = await db.get_task(tid)
+        assert row is not None
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(row["attempts"], 1)
+        self.assertAlmostEqual(row["not_before"], future, places=1)
+        # Отложенная задача не берётся воркером и не держит Render бодрым.
+        self.assertIsNone(await db.claim_next_task())
+        self.assertEqual(await db.runnable_tasks_count(), 0)
+        self.assertEqual(await db.active_tasks_count(), 1)
+        self.assertEqual(await db.queue_position(tid), 0)
+
+        # Созревшая задача снова доступна.
+        await db.defer_task(tid, time.time() - 1, note="срок пришёл")
+        self.assertEqual(await db.runnable_tasks_count(), 1)
+        claimed = await db.claim_next_task()
+        assert claimed is not None
+        self.assertEqual(claimed["id"], tid)
+        self.assertEqual(claimed["attempts"], 2)
+
+        # Возврат из Worker'а: дубликат по sid не создаётся, новый — создаётся.
+        self.assertIsNone(
+            await db.add_resumed_task(
+                sid="sid-1", user_id=uid, chat_id=uid, topic="кот",
+                mood="fun", genre="pop", vocal="male",
+            )
+        )
+        new_id = await db.add_resumed_task(
+            sid="sid-2", user_id=uid, chat_id=uid, topic="пёс",
+            mood="auto", genre="auto", vocal="auto",
+        )
+        self.assertIsNotNone(new_id)
+        new_row = await db.get_task(int(new_id))
+        assert new_row is not None
+        self.assertEqual(new_row["sid"], "sid-2")
+        self.assertEqual(new_row["status"], "pending")
+
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -419,8 +460,10 @@ class WorkerFlowTests(unittest.IsolatedAsyncioTestCase):
         self.old_cookie, self.old_hf = config.SUNO_COOKIE, config.HF_TOKEN
         self.old_ace_url = getattr(config, "ACESTEP_API_URL", "")
         self.old_ace_hf = getattr(config, "ACESTEP_HF_ENABLED", True)
+        self.old_router = getattr(config, "ROUTER_URL", "")
         config.SUNO_COOKIE, config.HF_TOKEN, config.ACESTEP_API_URL = "", "", ""
         config.ACESTEP_HF_ENABLED = False
+        config.ROUTER_URL = ""  # не ходить в Worker из тестов
         pipeline.reset_cooldowns()
 
     async def asyncTearDown(self) -> None:
@@ -429,6 +472,7 @@ class WorkerFlowTests(unittest.IsolatedAsyncioTestCase):
         config.SUNO_COOKIE, config.HF_TOKEN = self.old_cookie, self.old_hf
         config.ACESTEP_API_URL = self.old_ace_url
         config.ACESTEP_HF_ENABLED = self.old_ace_hf
+        config.ROUTER_URL = self.old_router
         pipeline.reset_cooldowns()
         self.tmp.cleanup()
 
@@ -490,6 +534,47 @@ class WorkerFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["status"], "failed")
         self.assertIn("refusal", row["error"])
         self.assertEqual(fake.audios, [])
+
+    async def test_process_task_vocal_retry_defers_with_eta(self) -> None:
+        uid = 558
+        tid = await db.create_task(uid, uid, "кот в космосе", "fun", "pop", "male", sid="sid-def")
+        task = await db.claim_next_task()
+        assert task is not None
+        fake = FakeBot()
+
+        async def fake_plan(topic: str, mood: str, genre: str, vocal: str) -> llm.SongPlan:
+            return llm.fallback_plan(topic, mood, genre, vocal)
+
+        async def deferred(plan, cancel_check=None, **kwargs):  # noqa: ANN001, ANN003
+            raise pipeline.VocalRetry(600.0, "ace-hf: квота ZeroGPU исчерпана")
+
+        with self._patch("songbot.llm.generate_plan", side_effect=fake_plan), self._patch(
+            "songbot.pipeline.generate_song", side_effect=deferred
+        ):
+            await self.songbot_bot.process_task(fake, task)  # type: ignore[arg-type]
+
+        row = await db.get_task(tid)
+        assert row is not None
+        self.assertEqual(row["status"], "pending", "задача отложена, не провалена")
+        self.assertEqual(row["attempts"], 1)
+        self.assertGreater(row["not_before"], time.time() + 300)
+        self.assertEqual(fake.audios, [])
+        text = "\n".join(m[1] for m in fake.messages)
+        self.assertIn("Вокал-генератор", text)
+        self.assertIn("~10 мин", text)
+        self.assertIn("/cancel", text)
+        # Отложенная задача не подхватывается воркером, пока срок не наступил.
+        self.assertIsNone(await db.claim_next_task())
+
+    async def test_status_text_shows_wait_eta(self) -> None:
+        uid = 559
+        tid = await db.create_task(uid, uid, "кот", "auto", "auto", "auto")
+        await db.defer_task(tid, time.time() + 3600, note="квота")
+        row = await db.get_task(tid)
+        assert row is not None
+        text = self.songbot_bot._status_text(row)
+        self.assertIn("ждёт вокал-генератор", text)
+        self.assertIn("МСК", text)
 
 
 class BotDiagTests(unittest.TestCase):

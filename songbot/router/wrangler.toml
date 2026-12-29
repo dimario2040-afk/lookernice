@@ -2,10 +2,12 @@
 # Деплой:  cd songbot/router  ->  npx wrangler deploy
 # (или: node <путь к wrangler.js> deploy из кеша npx)
 #
-# ВАЖНО: cron-пинг НЕ включён сознательно. Непрерывная проверка /healthz
-# держала бы Render Free бодрым 24/7 и сжигала бы общие 750 инстанс-часов
-# в месяц на весь workspace. Бот просыпается от самого вебхука, а Worker
-# ретраит доставку внутри одного запроса (см. worker.mjs).
+# Секрет WEBHOOK_SECRET (общий с ботом, заголовок X-Songbot-Secret) задаётся
+# командой:  npx wrangler secret put WEBHOOK_SECRET  (значение = SONGBOT_WEBHOOK_SECRET).
+#
+# Cron (каждые 5 минут) НЕ пингует бэкенд просто так: он только проверяет KV
+# с отложенными задачами (/defer) и будит Render, когда срок задачи подошёл.
+# Пустой KV = Render спит, 750 общих часов не жгутся.
 
 name = "songbot-router"
 main = "worker.mjs"
@@ -14,10 +16,13 @@ compatibility_date = "2026-12-01"
 [vars]
 # Единственный бэкенд: SongBot на Render Free.
 BACKEND_URL = "https://songbot-sne5.onrender.com"
-# Бюджет ретраев на один Telegram-запрос, мс (Telegram ждёт ~60с).
+# Бюджет ретраев вебхука на один Telegram-запрос, мс (Telegram ждёт ~60с).
 # RETRY_BUDGET_MS = "55000"
 
-# НЕ ВКЛЮЧАЙТЕ cron-пинг (см. комментарий выше). Пример на будущее, если
-# появится второй Always-On бэкенд и понадобится честный фейловер:
-# [triggers]
-# crons = ["* * * * *"]
+# Отложенные задачи (deferred:<sid>), которые Worker будит по cron.
+[[kv_namespaces]]
+binding = "STATE"
+id = "84b72639b8a74a4f99e40545ba19721e"
+
+[triggers]
+crons = ["*/5 * * * *"]

@@ -245,6 +245,16 @@ class AceHfProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(health), {"space/one", "space/two"})
         self.assertEqual(health["space/one"], 0)
 
+    async def test_next_attempt_in(self) -> None:
+        ace_hf._reset_space_cooldowns()
+        self.assertEqual(ace_hf.next_attempt_in(), 0.0)
+        ace_hf._cooldown_space("space/one", 120)
+        self.assertEqual(ace_hf.next_attempt_in(), 0.0, "второй Space ещё жив")
+        ace_hf._cooldown_space("space/two", 300)
+        eta = ace_hf.next_attempt_in()
+        self.assertGreater(eta, 100)
+        self.assertLessEqual(eta, 120)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -145,6 +145,18 @@ ACESTEP_HF_TIMEOUT = _float("ACESTEP_HF_TIMEOUT", 900.0)
 ACESTEP_HF_COOLDOWN = max(60, _int("ACESTEP_HF_COOLDOWN", 1800))
 ACESTEP_HF_QUOTA_COOLDOWN = max(60, _int("ACESTEP_HF_QUOTA_COOLDOWN", 3600))
 
+# --- Поллинг вокальных генераторов (ждать вокал, а не молча отдавать демо) ---
+# Если вокальные провайдеры (ACE-Step / ZeroGPU / Suno) настроены, но временно
+# недоступны (квота ZeroGPU, Space спит, cooldown) — задача не падает в
+# local-synth, а ставится в ожидание (pending + not_before) и повторяется,
+# пока не получится вокал или не выйдет срок ожидания. Пользователю пишем ETA.
+VOCAL_WAIT_ENABLED = _env("SONGBOT_VOCAL_WAIT", "1").lower() in ("1", "true", "yes", "on")
+VOCAL_POLL_SECONDS = max(60, _int("SONGBOT_VOCAL_POLL_SECONDS", 1800))
+VOCAL_MAX_WAIT_HOURS = max(1, _int("SONGBOT_VOCAL_MAX_WAIT_HOURS", 24))
+# URL Cloudflare-воркера: через него отложенные задачи (/defer) хранятся в KV,
+# а cron воркера будит Render в срок (SQLite на Render эфемерный и теряется во сне).
+ROUTER_URL = (_env("SONGBOT_ROUTER_URL") or _env("CLOUDFLARE_WORKER_URL")).rstrip("/")
+
 # --- LLM для текста песни ---------------------------------------------------
 # Порядок: Groq → Gemini → z.ai → OpenRouter → AIHubMix → DashScope.
 # Ключи те же, что у основного бота (см. корневой .env.example).

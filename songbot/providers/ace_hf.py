@@ -313,6 +313,18 @@ async def generate_ace_hf(
     raise ProviderError("ace-hf: " + "; ".join(errors)[:400])
 
 
+def next_attempt_in() -> float:
+    """Секунд до ближайшей возможной попытки (0 — есть живой Space)."""
+    spaces = list(getattr(config, "ACESTEP_HF_SPACES", []) or [])
+    if not spaces:
+        return 0.0
+    now = time.monotonic()
+    lefts = [_cooldown_left(s, now) for s in spaces]
+    if any(left <= 0 for left in lefts):
+        return 0.0
+    return max(1.0, min(lefts))
+
+
 def spaces_health() -> dict[str, int]:
     """Остаток cooldown по Space'ам (секунды) — для /healthz и диагностики."""
     now = time.monotonic()

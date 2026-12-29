@@ -32,6 +32,14 @@
 Groq → Gemini → z.ai → OpenRouter → AIHubMix → DashScope. Если все молчат —
 детерминированный шаблонный автор (песня всё равно будет).
 
+**Поллинг вокала.** Если вокальные генераторы настроены, но временно недоступны
+(квота ZeroGPU, Space спит/лежит, cooldown), водопад НЕ сдаётся сразу в
+local-synth: задача откладывается (`pending` + `not_before`), пользователь
+получает ETA («повторю через ~N ч, ≈ завтра в 12:31 МСК»), а копия задачи
+уходит в Cloudflare Worker (KV) — cron воркера будит Render в срок и
+возвращает задачу на `/internal/resume`. Продолжаем, пока не получим вокал
+или не выйдет `SONGBOT_VOCAL_MAX_WAIT_HOURS` (24 ч) — тогда отдаём демо.
+
 ## Архитектура надёжности (анти-отказыватель)
 
 Текущая схема — бюджет 0 ₽, без карт, один бэкенд:
@@ -233,6 +241,10 @@ gradio-приложения ACE-Step 1.5 (XL 4B turbo) на Hugging Face.
 | `ACESTEP_HF_MODEL` | `acestep-v15-xl-turbo` | DiT-модель в Space (XL 4B turbo) |
 | `ACESTEP_HF_TIMEOUT` | `900` | таймаут генерации на Space (сек, с учётом очереди) |
 | `ACESTEP_HF_COOLDOWN` / `ACESTEP_HF_QUOTA_COOLDOWN` | `1800` / `3600` | cooldown Space после ошибки / всей квоты ZeroGPU (сек) |
+| `SONGBOT_VOCAL_WAIT` | `1` | `1` = ждать вокал (повторять попытки позже), а не сразу отдавать демо |
+| `SONGBOT_VOCAL_POLL_SECONDS` | `1800` | период повтора, если точный срок освобождения неизвестен |
+| `SONGBOT_VOCAL_MAX_WAIT_HOURS` | `24` | максимум ожидания вокала; после — демо-фолбэк с пояснением |
+| `SONGBOT_ROUTER_URL` | — | URL Cloudflare Worker для отложенных задач (`/defer` + cron-пробуждение) |
 | `HF_TOKEN` | — | бесплатный токен Hugging Face для MusicGen |
 | `HF_MUSIC_MODELS` / `HF_TIMEOUT` | `facebook/musicgen-small,facebook/musicgen-medium` / `150` | HF MusicGen |
 | `GROQ_API_KEY`, `GEMINI_API_KEY`, `MODEL_API_KEY`, `AIHUBMIX_API_KEY`, `DASHSCOPE_API_KEY`, `OPENROUTER_API_KEY` | — | ключи LLM (общие с MOG) |
@@ -315,8 +327,8 @@ songbot/
   fly.toml           Fly.io: 1 машина 512MB + том /data (опционально, с картой)
   render.yaml        пример Render-сервиса (standby)
   router/
-    worker.mjs       Cloudflare Worker v2: прокси + ретраи холодного старта
-    wrangler.toml    конфиг воркера (BACKEND_URL; cron/KV отключены сознательно)
+    worker.mjs       Cloudflare Worker v3: прокси + ретраи + /defer + cron-пробуждение
+    wrangler.toml    конфиг воркера (BACKEND_URL, KV STATE, cron */5)
     test_router.mjs  оффлайн-тесты роутера (node)
     README.md        деплой воркера и подключение webhook
   scripts/

@@ -15,6 +15,7 @@ import logging
 import re
 import secrets
 import time
+import uuid
 from typing import Any
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -309,10 +310,11 @@ async def _auto_song_from_text(message: Message, state: FSMContext) -> None:
         mood=params["mood"],
         genre=params["genre"],
         vocal=params["vocal"],
+        sid=uuid.uuid4().hex[:12],
     )
     await state.clear()
     pos = await db.queue_position(task_id)
-    eta = "1–5 минут (вокал может дольше)" if pos <= 1 else "чуть дольше, пока идут задачи впереди"
+    eta_text = await _eta_line()
     await _send(
         message.bot,
         chat_id,
@@ -321,7 +323,8 @@ async def _auto_song_from_text(message: Message, state: FSMContext) -> None:
         f"🎭 Настроение: {MOOD_LABEL.get(params['mood'], params['mood'])}\n"
         f"🎸 Жанр: {GENRE_LABEL.get(params['genre'], params['genre'])}\n"
         f"🎤 Вокал: {VOCAL_LABEL.get(params['vocal'], params['vocal'])}\n\n"
-        f"Задача #{task_id} в очереди (позиция {pos}). Обычно {eta}.\n"
+        f"Задача #{task_id} в очереди (позиция {pos}).\n"
+        f"{eta_text}\n\n"
         "Хочешь выбрать параметры сам — /song. Отмена — /cancel.",
         _task_kb(task_id),
     )
@@ -372,12 +375,67 @@ def _quota_text(used: int) -> str:
     )
 
 
+def _fmt_wait(seconds: float) -> str:
+    """«~5 мин», «~2 ч 10 мин», «~1 д 4 ч» — человеческая длительность."""
+    seconds = max(0.0, float(seconds))
+    if seconds < 90:
+        return f"~{int(seconds)} с"
+    minutes = seconds / 60.0
+    if minutes < 60:
+        return f"~{int(round(minutes))} мин"
+    hours = minutes / 60.0
+    if hours < 24:
+        h = int(hours)
+        m = int(round((hours - h) * 60))
+        return f"~{h} ч {m} мин" if m else f"~{h} ч"
+    days = hours / 24.0
+    d = int(days)
+    h = int(round((days - d) * 24))
+    return f"~{d} д {h} ч" if h else f"~{d} д"
+
+
+def _msk_clock(eta_seconds: float) -> str:
+    """Когда наступит момент «через eta_seconds» по МСК: «сегодня в 12:31 МСК»."""
+    import datetime
+
+    now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=3)
+    target = now + datetime.timedelta(seconds=max(0.0, float(eta_seconds)))
+    hm = target.strftime("%H:%M")
+    days = (target.date() - now.date()).days
+    if days == 0:
+        return f"сегодня в {hm} МСК"
+    if days == 1:
+        return f"завтра в {hm} МСК"
+    return f"{target.strftime('%d.%m в %H:%M')} МСК"
+
+
+async def _eta_line() -> str:
+    """Строка про ожидание для ответа «принял задачу»."""
+    try:
+        eta = await pipeline.vocal_wait_eta()
+    except Exception:  # noqa: BLE001
+        eta = 0.0
+    if eta > 0:
+        return (
+            f"⏳ Вокал-генератор сейчас занят: следующая попытка через {_fmt_wait(eta)} "
+            f"(≈ {_msk_clock(eta)}). Поставлю в очередь и попробую сам — /cancel отменит."
+        )
+    return "Обычно занимает 1–5 минут (вокал может чуть дольше)."
+
+
 def _status_text(task: dict[str, Any] | None) -> str:
     if not task:
         return "📊 Активных задач нет. Создать песню — /song"
     status = task["status"]
     title = f" «{_esc(task['title'])}»" if task.get("title") else ""
     if status == "pending":
+        not_before = float(task.get("not_before") or 0.0)
+        wait = not_before - time.time()
+        if wait > 0:
+            return (
+                f"⏳ Задача #{task['id']}{title} ждёт вокал-генератор: "
+                f"следующая попытка через {_fmt_wait(wait)} (≈ {_msk_clock(wait)})."
+            )
         return f"⏳ Задача #{task['id']}{title} в очереди."
     if status == "processing":
         return f"🎛 Задача #{task['id']}{title} генерируется — скоро пришлю."
@@ -722,16 +780,18 @@ async def cb_go(cb: CallbackQuery, state: FSMContext) -> None:
         mood=str(draft.get("mood") or "auto"),
         genre=str(draft.get("genre") or "auto"),
         vocal=str(draft.get("vocal") or "auto"),
+        sid=uuid.uuid4().hex[:12],
     )
     await state.clear()
     pos = await db.queue_position(task_id)
     await cb.answer("Принято!")
-    eta = "1–5 минут (вокал может дольше)" if pos <= 1 else "чуть дольше, пока идут задачи впереди"
+    eta_text = await _eta_line()
     await _guarded_edit(
         cb,
         "✅ <b>Принято!</b>\n"
         f"Задача #{task_id} в очереди (позиция {pos}).\n"
-        f"Обычно занимает {eta}. Пришлю сюда аудио, обложку и текст.\n\n"
+        f"{eta_text}\n"
+        "Пришлю сюда аудио, обложку и текст.\n\n"
         "Статус — /status, отмена — /cancel.",
         _task_kb(task_id),
     )
@@ -867,6 +927,39 @@ async def on_free_text(message: Message, state: FSMContext) -> None:
     await _auto_song_from_text(message, state)
 
 
+@router.message()
+async def on_any_other(message: Message, state: FSMContext) -> None:
+    """Любое сообщение без текста (стикер, фото, голос, видео…) — не молчим.
+
+    В личке отвечаем подсказкой с главным меню; в группах — только если это
+    ответ на сообщение бота (иначе не спамим на каждый стикер).
+    """
+    if not message.from_user or message.from_user.is_bot:
+        return
+    is_group = message.chat.type in ("group", "supergroup")
+    if is_group:
+        replied = message.reply_to_message
+        replied_user = replied.from_user if replied else None
+        bot_username = (getattr(message.bot, "username", None) or "").lower()
+        replied_to_bot = bool(
+            replied_user
+            and (
+                (getattr(message.bot, "id", None) and replied_user.id == message.bot.id)
+                or (bot_username and (replied_user.username or "").lower() == bot_username)
+            )
+        )
+        if not replied_to_bot:
+            return
+    await _send(
+        message.bot,
+        message.chat.id,
+        "🙂 Я понимаю только текст. Напиши тему словами — например, "
+        "«песня про кота на заводе» — и я сразу возьму её в работу.\n"
+        "Что я умею — /help.",
+        _main_kb(),
+    )
+
+
 # ------------------------------------------------------------------- воркер
 
 
@@ -874,6 +967,52 @@ def _filename(title: str, ext: str) -> str:
     safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", title or "song").strip(" .")
     safe = re.sub(r"\s+", " ", safe)[:60] or "song"
     return f"{safe}.{ext or 'mp3'}"
+
+
+async def _defer_remote(task: dict[str, Any], not_before: float) -> None:
+    """Отдать отложенную задачу в Cloudflare Worker (KV).
+
+    SQLite на Render Free эфемерный: пока Render спит, задача в нём пропадёт.
+    Worker по cron разбудит Render в срок и пришлёт задачу обратно на
+    /internal/resume — так отложенный вокал не теряется.
+    """
+    base = getattr(config, "ROUTER_URL", "") or ""
+    if not base:
+        return
+    payload = {
+        "sid": task.get("sid") or "",
+        "at": float(not_before),
+        "task": {
+            "user_id": int(task["user_id"]),
+            "chat_id": int(task["chat_id"]),
+            "topic": task["topic"],
+            "mood": task["mood"],
+            "genre": task["genre"],
+            "vocal": task["vocal"],
+            "created_at": float(task.get("created_at") or time.time()),
+        },
+    }
+    try:
+        import aiohttp
+
+        async with aiohttp.ClientSession() as s:
+            async with s.post(
+                f"{base.rstrip('/')}/defer",
+                json=payload,
+                headers={
+                    "X-Songbot-Secret": config.WEBHOOK_SECRET_RAW,
+                    "User-Agent": "songbot-bot/1.0",
+                },
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as r:
+                log.info(
+                    "defer -> worker HTTP %s (sid=%s, at=%s)",
+                    r.status,
+                    payload["sid"],
+                    int(not_before),
+                )
+    except Exception:  # noqa: BLE001
+        log.warning("не удалось отдать отложенную задачу воркеру", exc_info=True)
 
 
 async def process_task(bot: Bot, task: dict[str, Any]) -> None:
@@ -909,6 +1048,44 @@ async def process_task(bot: Bot, task: dict[str, Any]) -> None:
 
         try:
             result = await pipeline.generate_song(plan, cancel_check=lambda: db.is_cancel_requested(task_id))
+        except pipeline.VocalRetry as exc:
+            elapsed = time.time() - float(task.get("created_at") or time.time())
+            max_wait = float(getattr(config, "VOCAL_MAX_WAIT_HOURS", 24)) * 3600.0
+            if elapsed + exc.eta_seconds > max_wait:
+                # Ждём уже дольше лимита — отдаём демо-версию с честным пояснением.
+                await _send(
+                    bot,
+                    chat_id,
+                    f"⏳ Вокал-генератор так и не освободился (ещё ждать {_fmt_wait(exc.eta_seconds)}). "
+                    "Отдаю демо-инструментал, чтобы не томить.",
+                )
+                result = await pipeline.generate_song(
+                    plan,
+                    cancel_check=lambda: db.is_cancel_requested(task_id),
+                    force_fallback=True,
+                )
+            else:
+                not_before = time.time() + exc.eta_seconds
+                await db.defer_task(task_id, not_before, note=exc.reason)
+                await _defer_remote(task, not_before)
+                await _send(
+                    bot,
+                    chat_id,
+                    "⏳ <b>Вокал-генератор сейчас недоступен.</b>\n"
+                    f"Причина: <code>{_esc(exc.reason[:200])}</code>\n"
+                    f"Повторю попытку через {_fmt_wait(exc.eta_seconds)} "
+                    f"(≈ {_msk_clock(exc.eta_seconds)}).\n"
+                    "Задача остаётся в очереди — как только получится, пришлю песню.\n"
+                    "Отменить — /cancel.",
+                    _task_kb(task_id),
+                )
+                log.info(
+                    "Задача #%s отложена на %dс (%s)",
+                    task_id,
+                    int(exc.eta_seconds),
+                    exc.reason[:160],
+                )
+                return
         except TaskCancelled:
             await db.finish_task(task_id, "cancelled")
             await _send(bot, chat_id, "🛑 Генерация отменена.")
@@ -1036,7 +1213,7 @@ async def _keepalive() -> None:
     await asyncio.sleep(120)
     while True:
         try:
-            need_ping = config.KEEPALIVE or (await db.active_tasks_count()) > 0
+            need_ping = config.KEEPALIVE or (await db.runnable_tasks_count()) > 0
         except Exception:  # noqa: BLE001
             need_ping = config.KEEPALIVE
         if need_ping:
@@ -1151,6 +1328,43 @@ async def _run_webhook(bot: Bot, dp: Dispatcher) -> None:
 
     app.router.add_get("/", health)
     app.router.add_get("/healthz", health)
+
+    async def resume_task(request: Any) -> Any:
+        """Вернуть отложенную задачу из Worker'а (KV) после пробуждения Render.
+
+        Защищено тем же секретом, что и webhook (заголовок X-Songbot-Secret).
+        """
+        given = request.headers.get("X-Songbot-Secret", "")
+        if not secrets.compare_digest(given, secret):
+            return web.Response(status=401)
+        try:
+            data = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"ok": False, "error": "bad json"}, status=400)
+        t = data.get("task") if isinstance(data, dict) else None
+        if not isinstance(t, dict):
+            return web.json_response({"ok": False, "error": "no task"}, status=400)
+        topic = str(t.get("topic") or "").strip()[: config.MAX_TOPIC_LEN]
+        if not topic:
+            return web.json_response({"ok": False, "error": "no topic"}, status=400)
+        try:
+            task_id = await db.add_resumed_task(
+                sid=str(data.get("sid") or t.get("sid") or "")[:64],
+                user_id=int(t.get("user_id") or 0),
+                chat_id=int(t.get("chat_id") or 0),
+                topic=topic,
+                mood=str(t.get("mood") or "auto"),
+                genre=str(t.get("genre") or "auto"),
+                vocal=str(t.get("vocal") or "auto"),
+                created_at=float(t.get("created_at") or 0.0),
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("resume: не удалось добавить задачу")
+            return web.json_response({"ok": False}, status=500)
+        log.info("resume: sid=%s -> %s", str(data.get("sid") or "-")[:24], task_id if task_id else "уже есть")
+        return web.json_response({"ok": True, "task_id": task_id})
+
+    app.router.add_post("/internal/resume", resume_task)
     DedupeWebhookHandler(dispatcher=dp, bot=bot, secret_token=secret).register(app, path=hook_path)
     setup_application(app, dp, bot=bot)
 

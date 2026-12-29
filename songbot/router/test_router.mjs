@@ -1,15 +1,39 @@
-// Оффлайн-тесты роутера v2 (один бэкенд + ретраи холодного старта):
+// Оффлайн-тесты роутера v2.1 (прокси + холодный старт + отложенные задачи):
 //   node songbot/router/test_router.mjs
 import assert from "node:assert/strict";
 import worker from "./worker.mjs";
+
+class FakeKV {
+  constructor() {
+    this.map = new Map();
+  }
+  async get(k) {
+    return this.map.has(k) ? this.map.get(k) : null;
+  }
+  async put(k, v) {
+    this.map.set(k, v);
+  }
+  async delete(k) {
+    this.map.delete(k);
+  }
+  async list({ prefix = "" } = {}) {
+    const keys = [...this.map.keys()]
+      .filter((k) => k.startsWith(prefix))
+      .map((name) => ({ name }));
+    return { keys, list_complete: true };
+  }
+}
 
 // Быстрые задержки, чтобы тесты не ждали продакшн-бюджет 55с.
 function makeEnv(extra = {}) {
   return {
     BACKEND_URL: "https://backend.test",
+    WEBHOOK_SECRET: "s3cret",
+    STATE: new FakeKV(),
     RETRY_BUDGET_MS: 400,
     RETRY_FIRST_DELAY_MS: 10,
     RETRY_MAX_DELAY_MS: 25,
+    RESUME_WAIT_MS: 5,
     ...extra,
   };
 }
@@ -37,6 +61,17 @@ function updateRequest() {
       "x-telegram-bot-api-secret-token": "s3cret",
     },
     body: JSON.stringify({ update_id: 1, message: { text: "hi" } }),
+  });
+}
+
+function deferRequest(body, secret = "s3cret") {
+  return new Request("https://router.test/defer", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-songbot-secret": secret,
+    },
+    body: JSON.stringify(body),
   });
 }
 
@@ -113,7 +148,7 @@ function bodyToJson(body) {
   const data = await resp.json();
   assert.equal(data.ok, true);
   assert.equal(data.service, "songbot-router");
-  assert.equal(data.version, 2);
+  assert.equal(data.version, 3);
   assert.equal(data.backend, "https://backend.test");
   console.log("ok: /router-status");
 }
@@ -136,6 +171,85 @@ function bodyToJson(body) {
   const data = await resp.json();
   assert.equal(data.error, "BACKEND_URL is not configured");
   console.log("ok: 500 when BACKEND_URL missing");
+}
+
+// 9. /defer: без правильного секрета 403, с секретом кладёт задачу в KV.
+{
+  const env = makeEnv();
+  const bad = await worker.fetch(deferRequest({ sid: "s1", at: 100, task: { topic: "кот" } }, "nope"), env);
+  assert.equal(bad.status, 403);
+
+  const badBody = await worker.fetch(deferRequest({ sid: "s1", at: 100 }), env);
+  assert.equal(badBody.status, 400);
+
+  const at = Date.now() / 1000 + 3600;
+  const ok = await worker.fetch(
+    deferRequest({ sid: "s1", at, task: { topic: "кот", user_id: 1, chat_id: 1 } }),
+    env,
+  );
+  assert.equal(ok.status, 200);
+  const raw = await env.STATE.get("deferred:s1");
+  assert.ok(raw, "deferred item stored in KV");
+  const item = JSON.parse(raw);
+  assert.equal(item.sid, "s1");
+  assert.equal(item.task.topic, "кот");
+  assert.ok(Math.abs(item.at - at) < 1);
+  console.log("ok: /defer validates secret and stores task in KV");
+}
+
+// 10. Cron: созревшая задача будит бэкенд через /internal/resume и удаляется.
+{
+  const env = makeEnv();
+  installFetch(() => {
+    throw new Error("unexpected fetch");
+  });
+  await env.STATE.put(
+    "deferred:due",
+    JSON.stringify({ sid: "due", at: Date.now() / 1000 - 10, task: { topic: "кот" } }),
+  );
+  await env.STATE.put(
+    "deferred:future",
+    JSON.stringify({ sid: "future", at: Date.now() / 1000 + 3600, task: { topic: "пёс" } }),
+  );
+  const calls = installFetch(() => new Response('{"ok":true}', { status: 200 }));
+  await worker.scheduled({}, env, {});
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://backend.test/internal/resume");
+  assert.equal(calls[0].method, "POST");
+  assert.equal(calls[0].headers.get("x-songbot-secret"), "s3cret");
+  const sent = bodyToJson(calls[0].body);
+  assert.equal(sent.sid, "due");
+  assert.equal(sent.task.topic, "кот");
+  assert.equal(await env.STATE.get("deferred:due"), null, "due task removed");
+  assert.ok(await env.STATE.get("deferred:future"), "future task kept");
+  console.log("ok: cron resumes due task and keeps future one");
+}
+
+// 11. Cron: бэкенд спит/5xx → задача остаётся в KV до следующего раза.
+{
+  const env = makeEnv();
+  await env.STATE.put(
+    "deferred:retry",
+    JSON.stringify({ sid: "retry", at: Date.now() / 1000 - 5, task: { topic: "кот" } }),
+  );
+  const calls = installFetch(() => new Response("bad gateway", { status: 502 }));
+  await worker.scheduled({}, env, {});
+  assert.ok(calls.length >= 2, "retried several times");
+  assert.ok(await env.STATE.get("deferred:retry"), "task kept for next cron");
+  console.log(`ok: cron keeps task after ${calls.length} failed attempts`);
+}
+
+// 12. Cron: 4xx от бэкенда — повторять бессмысленно, запись удаляется.
+{
+  const env = makeEnv();
+  await env.STATE.put(
+    "deferred:bad",
+    JSON.stringify({ sid: "bad", at: Date.now() / 1000 - 5, task: { topic: "кот" } }),
+  );
+  installFetch(() => new Response("bad request", { status: 400 }));
+  await worker.scheduled({}, env, {});
+  assert.equal(await env.STATE.get("deferred:bad"), null);
+  console.log("ok: cron drops task rejected with 4xx");
 }
 
 console.log("ALL ROUTER TESTS PASSED");
