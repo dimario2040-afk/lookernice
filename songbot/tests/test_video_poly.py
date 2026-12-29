@@ -41,5 +41,46 @@ class VideoPolyTests(unittest.TestCase):
             config.POLY_VIDEO_SPACE = old_explicit
 
 
+class VideoVerticalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_make_poly_video_passes_vertical_and_watermark(self) -> None:
+        calls: dict = {}
+
+        def fake_render(space, token, audio_b64, style, seed, max_seconds, vertical, watermark):
+            calls.update(
+                space=space,
+                style=style,
+                vertical=vertical,
+                watermark=watermark,
+                max_seconds=max_seconds,
+            )
+            return b"mp4-bytes"
+
+        old_render = video_poly._render_sync
+        old_spaces = config.ACESTEP_HF_SPACES
+        old_space = getattr(config, "POLY_VIDEO_SPACE", "")
+        old_vert = getattr(config, "POLY_VIDEO_VERTICAL", True)
+        try:
+            video_poly._render_sync = fake_render
+            config.POLY_VIDEO_SPACE = ""
+            config.ACESTEP_HF_SPACES = ["MoleHistory/ace-step-jam-ru#jam"]
+            config.POLY_VIDEO_VERTICAL = True
+            out = await video_poly.make_poly_video(
+                b"mp3", style="rock", seed=5, watermark="@Bot", max_seconds=20.0
+            )
+            self.assertEqual(out, b"mp4-bytes")
+            self.assertTrue(calls["vertical"])
+            self.assertEqual(calls["watermark"], "@Bot")
+            self.assertEqual(calls["space"], "MoleHistory/ace-step-jam-ru")
+
+            config.POLY_VIDEO_VERTICAL = False
+            await video_poly.make_poly_video(b"mp3", style="rock", seed=5, watermark="")
+            self.assertFalse(calls["vertical"])
+        finally:
+            video_poly._render_sync = old_render
+            config.ACESTEP_HF_SPACES = old_spaces
+            config.POLY_VIDEO_SPACE = old_space
+            config.POLY_VIDEO_VERTICAL = old_vert
+
+
 if __name__ == "__main__":
     unittest.main()

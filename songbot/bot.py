@@ -1407,6 +1407,7 @@ async def process_task(bot: Bot, task: dict[str, Any]) -> None:
                     audio,
                     style=f"{plan.style_key} {plan.style}",
                     seed=task_id,
+                    watermark=f"@{_bot_username()}",
                 )
                 await bot.send_video(
                     chat_id,

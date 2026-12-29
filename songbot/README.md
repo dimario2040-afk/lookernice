@@ -44,7 +44,9 @@ local-synth: задача откладывается (`pending` + `not_before`),
 MP4 под музыку (энергия аудио → пульс фона и вращающегося 3D-икосаэдра) и
 присылает видео отдельным сообщением. Рендер идёт на CPU нашего HF Space
 (`/render_video`) — GPU-квоту ZeroGPU не тратит; отключается
-`SONGBOT_POLY_VIDEO=0`.
+`SONGBOT_POLY_VIDEO=0`. Видео вертикальное 9:16 (480×854) с вжжённым водяным
+знаком `@username` бота — готово для Shorts/Reels/Stories
+(`SONGBOT_POLY_VIDEO_VERTICAL=0` — квадрат 480×480).
 
 **Свои стихи.** В личке многострочное сообщение (или текст с тегами
 `[Куплет]/[Припев]/[Verse]`) считается готовыми стихами: LLM оформляет только
@@ -271,6 +273,7 @@ gradio-приложения ACE-Step 1.5 (XL 4B turbo) на Hugging Face.
 | `SONGBOT_POLY_VIDEO` | `1` | `1` = после MP3 рисовать полигональное MP4 под трек (рендер на HF Space, CPU) |
 | `SONGBOT_POLY_VIDEO_SPACE` | — | Space для видео (по умолчанию первый `#jam`-Space из `ACESTEP_HF_SPACES`) |
 | `SONGBOT_POLY_VIDEO_MAX_SECONDS` / `SONGBOT_POLY_VIDEO_TIMEOUT` | `90` / `300` | макс. длина видео (сек) и таймаут рендера |
+| `SONGBOT_POLY_VIDEO_VERTICAL` | `1` | `1` = вертикальное 9:16 (480×854, Shorts/Stories), `0` = квадрат 480×480 |
 | `HF_TOKEN` | — | бесплатный токен Hugging Face для MusicGen |
 | `HF_MUSIC_MODELS` / `HF_TIMEOUT` | `facebook/musicgen-small,facebook/musicgen-medium` / `150` | HF MusicGen |
 | `GROQ_API_KEY`, `GEMINI_API_KEY`, `MODEL_API_KEY`, `AIHUBMIX_API_KEY`, `DASHSCOPE_API_KEY`, `OPENROUTER_API_KEY` | — | ключи LLM (общие с MOG) |

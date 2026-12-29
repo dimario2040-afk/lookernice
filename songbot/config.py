@@ -172,6 +172,8 @@ POLY_VIDEO_ENABLED = _env("SONGBOT_POLY_VIDEO", "1").lower() in ("1", "true", "y
 POLY_VIDEO_SPACE = _env("SONGBOT_POLY_VIDEO_SPACE")  # пусто → первый #jam-Space
 POLY_VIDEO_MAX_SECONDS = _float("SONGBOT_POLY_VIDEO_MAX_SECONDS", 90.0)
 POLY_VIDEO_TIMEOUT = _float("SONGBOT_POLY_VIDEO_TIMEOUT", 300.0)
+# 1 = вертикальное 9:16 (Shorts/Reels/Stories), 0 = квадрат 1:1
+POLY_VIDEO_VERTICAL = _env("SONGBOT_POLY_VIDEO_VERTICAL", "1").lower() in ("1", "true", "yes", "on")
 
 # --- LLM для текста песни ---------------------------------------------------
 # Порядок: Groq → Gemini → z.ai → OpenRouter → AIHubMix → DashScope.

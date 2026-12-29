@@ -48,6 +48,8 @@ def _render_sync(
     style: str,
     seed: int,
     max_seconds: float,
+    vertical: bool,
+    watermark: str,
 ) -> bytes:
     if _GradioClient is None:
         raise RuntimeError("video: gradio_client не установлен")
@@ -60,6 +62,8 @@ def _render_sync(
         style=style,
         seed=int(seed),
         max_seconds=float(max_seconds),
+        vertical=bool(vertical),
+        watermark=str(watermark or ""),
         api_name="/render_video",
     )
     return _extract_mp4(result)
@@ -72,6 +76,8 @@ async def make_poly_video(
     seed: int = 0,
     max_seconds: float | None = None,
     timeout: float | None = None,
+    vertical: bool | None = None,
+    watermark: str = "",
 ) -> bytes:
     """Отрисовать низкополигональный MP4 под трек (mp3 bytes → mp4 bytes)."""
     if not audio_bytes:
@@ -80,20 +86,31 @@ async def make_poly_video(
     if not space:
         raise RuntimeError("video: не настроен Space для полигонального видео")
     token = _token()
+    if vertical is None:
+        vertical = bool(getattr(config, "POLY_VIDEO_VERTICAL", True))
     if max_seconds is None:
         max_seconds = float(getattr(config, "POLY_VIDEO_MAX_SECONDS", 90.0) or 90.0)
     if timeout is None:
         timeout = float(getattr(config, "POLY_VIDEO_TIMEOUT", 300.0) or 300.0)
     audio_b64 = base64.b64encode(audio_bytes).decode()
     log.info(
-        "Полигональное видео: рендер на %s (%.0fс, стиль=%r)",
+        "Полигональное видео: рендер на %s (%.0fс, %s, стиль=%r)",
         space,
         max_seconds,
+        "вертикальное 9:16" if vertical else "квадрат 1:1",
         (style or "")[:40],
     )
     return await asyncio.wait_for(
         asyncio.to_thread(
-            _render_sync, space, token, audio_b64, style, seed, max_seconds
+            _render_sync,
+            space,
+            token,
+            audio_b64,
+            style,
+            seed,
+            max_seconds,
+            vertical,
+            watermark,
         ),
         timeout=timeout,
     )
