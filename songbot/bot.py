@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import re
 import secrets
@@ -1250,8 +1251,12 @@ class DedupeWebhookHandler(SimpleRequestHandler):
         ):
             return _web.Response(body="Unauthorized", status=401)
         try:
-            update = await request.json(loads=bot.session.json_loads)
+            # aiogram 3.34+: session.json_loads по умолчанию None, поэтому
+            # request.json(loads=None) падал бы TypeError (раньше было json.loads).
+            loads = getattr(bot.session, "json_loads", None) or json.loads
+            update = loads((await request.read()).decode("utf-8"))
         except Exception:  # noqa: BLE001
+            log.warning("webhook: не смог разобрать JSON апдейта", exc_info=True)
             return _web.json_response({}, dumps=bot.session.json_dumps)
 
         update_id = 0

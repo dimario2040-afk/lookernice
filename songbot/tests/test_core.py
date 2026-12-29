@@ -593,6 +593,100 @@ class BotDiagTests(unittest.TestCase):
         self.assertEqual(songbot_bot._seconds_since(0), 0)
         self.assertEqual(songbot_bot._seconds_since("мусор"), 0)
 
+    def test_fmt_wait_and_clock(self) -> None:
+        from songbot import bot as songbot_bot
+
+        self.assertEqual(songbot_bot._fmt_wait(30), "~30 с")
+        self.assertEqual(songbot_bot._fmt_wait(600), "~10 мин")
+        self.assertIn("ч", songbot_bot._fmt_wait(2 * 3600 + 10 * 60))
+        self.assertIn("д", songbot_bot._fmt_wait(26 * 3600))
+        self.assertIn("МСК", songbot_bot._msk_clock(3600))
+
+
+class WebhookHandlerTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_db = config.DB_PATH
+        config.DB_PATH = os.path.join(self.tmp.name, "wh.db")
+        await db.init_db(config.DB_PATH)
+
+    async def asyncTearDown(self) -> None:
+        await db.close_db()
+        config.DB_PATH = self.old_db
+        self.tmp.cleanup()
+
+    async def test_dedupe_handler_handles_none_json_loads(self) -> None:
+        """Регрессия: aiogram 3.34 отдаёт session.json_loads=None."""
+        from songbot import bot as songbot_bot
+
+        class SessionStub:
+            json_loads = None
+            json_dumps = staticmethod(json.dumps)
+
+        class BotStub:
+            session = SessionStub()
+            id = 1
+
+        class RequestStub:
+            def __init__(self, raw: bytes) -> None:
+                self._raw = raw
+                self.headers = {"X-Telegram-Bot-Api-Secret-Token": "s"}
+
+            async def read(self) -> bytes:
+                return self._raw
+
+        class DispatcherStub:
+            def __init__(self) -> None:
+                self.got: list[dict] = []
+
+            async def feed_raw_update(self, *, bot, update, **kwargs) -> None:  # noqa: ANN001, ANN003
+                self.got.append(update)
+
+        disp = DispatcherStub()
+        handler = songbot_bot.DedupeWebhookHandler(
+            dispatcher=disp, bot=BotStub(), secret_token="s"
+        )
+        raw = json.dumps({"update_id": 424242, "message": {"message_id": 1}}).encode()
+
+        resp = await handler.handle(RequestStub(raw))
+        self.assertEqual(resp.status, 200)
+        for task in list(handler._background_feed_update_tasks):
+            await task
+        self.assertEqual(len(disp.got), 1)
+        self.assertEqual(disp.got[0]["update_id"], 424242)
+
+        # Повторная доставка того же update_id не диспатчится.
+        await handler.handle(RequestStub(raw))
+        for task in list(handler._background_feed_update_tasks):
+            await task
+        self.assertEqual(len(disp.got), 1)
+
+    async def test_dedupe_handler_rejects_bad_secret(self) -> None:
+        from songbot import bot as songbot_bot
+
+        class RequestStub:
+            headers = {"X-Telegram-Bot-Api-Secret-Token": "wrong"}
+
+            async def read(self) -> bytes:
+                return b"{}"
+
+        class BotStub:
+            class session:  # noqa: N801
+                json_loads = None
+                json_dumps = staticmethod(json.dumps)
+
+            id = 1
+
+        class DispatcherStub:
+            async def feed_raw_update(self, **kwargs) -> None:  # noqa: ANN003
+                raise AssertionError("should not dispatch")
+
+        handler = songbot_bot.DedupeWebhookHandler(
+            dispatcher=DispatcherStub(), bot=BotStub(), secret_token="s"
+        )
+        resp = await handler.handle(RequestStub())
+        self.assertEqual(resp.status, 401)
+
 
 if __name__ == "__main__":
     unittest.main()
