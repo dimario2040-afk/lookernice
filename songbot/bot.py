@@ -34,7 +34,7 @@ from aiogram.types import (
     Message,
 )
 
-from . import audio_utils, config, db, llm, pipeline
+from . import audio_utils, banter, config, db, llm, pipeline
 from .providers.base import TaskCancelled
 
 log = logging.getLogger("songbot.bot")
@@ -102,12 +102,13 @@ PROVIDER_LABEL = {
 HELP_TEXT = (
     "🎵 <b>SongBot</b> — бесплатный генератор песен.\n\n"
     "Как это работает:\n"
-    "1. /song — расскажи тему (можно трэш, шутку, что угодно).\n"
-    "2. Выбери настроение, жанр и вокал кнопками.\n"
-    "3. Подтверди — песня встанет в очередь, обычно 1–5 минут (вокал — дольше).\n"
-    "4. Бот пришлёт аудио, обложку и текст.\n\n"
+    "• Просто напиши тему сообщением (без команд) — я сам подберу настроение, "
+    "жанр и вокал и сразу возьму песню в работу.\n"
+    "• /song — если хочешь выбрать всё вручную: тему, настроение, жанр, вокал.\n"
+    "• В группах я иногда встреваю с комментарием, когда слышу что-то "
+    "НЕУЮТНОЕ. Не обращай внимания 😬\n\n"
     "Команды:\n"
-    "/song — создать песню\n"
+    "/song — создать песню вручную\n"
     "/status — что с моей задачей\n"
     "/cancel — отменить текущую задачу\n"
     "/quota — сколько генераций осталось\n"
@@ -176,6 +177,141 @@ def _task_kb(task_id: int) -> InlineKeyboardMarkup:
 
 def _esc(text: str) -> str:
     return html.escape(str(text or ""), quote=False)
+
+
+# --------------------------------------------- авто-разбор темы (как MOG-бот)
+
+_MOOD_HINTS: list[tuple[str, list[str]]] = [
+    ("sad", ["груст", "печал", "тоск", "плак", "одинок", "дожд", "разлук", "потер", "слёз", "слез", "боль"]),
+    ("angry", ["зл", "бес", "агресс", "ненавист", "ярост", "войн", "метал", "рамштайн", "rammstein", "протест", "злость"]),
+    ("epic", ["эпик", "эпос", "геро", "подвиг", "побед", "битв", "космос", "легенд", "триумф", "сага"]),
+    ("absurd", ["абсурд", "треш", "трэш", "угар", "мем", "говн", "смешн", "прикол", "кринж", "дичь", "бред", "шиз", "жоп", "попа", "какаш"]),
+    ("fun", ["весёл", "весел", "радост", "солнц", "лето", "танц", "праздн", "любов", "смех", "хихи", "пляс"]),
+]
+
+_GENRE_HINTS: list[tuple[str, list[str]]] = [
+    ("rap", ["рэп", "rap", "хип-хоп", "хип хоп", "hip-hop", "trap", "трэп", "фристайл", "баттл", "биток"]),
+    ("industrial", ["рамштайн", "rammstein", "индастриал", "industrial", "neue deutsche"]),
+    ("metal", ["метал", "metal", "металл", "дум", "deathcore", "metalcore"]),
+    ("rock", ["рок", "rock", "панк", "punk", "гитар", "гранж", "grunge"]),
+    ("chansonpop", ["сердючк", "serduchka", "поп-шансон", "поп шансон", "эстрад", "гармошк", "верка"]),
+    ("chanson", ["шансон", "chanson", "блатн", "тюрьм", "зэк", "колым", "наколк"]),
+    ("electronic", ["электрон", "electronic", "техно", "techno", "синтвейв", "synthwave", "фонк", "phonk", "хаус", "house", "edm", "транс", "trance"]),
+    ("folk", ["фолк", "folk", "народн", "балалайк", "кантри", "country", "былин"]),
+    ("disco", ["диско", "disco", "фанк", "funk", "ретро"]),
+    ("lofi", ["lo-fi", "lofi", "lo fi", "чилл", "chill", "лоу-фай"]),
+]
+
+
+def _infer_song_params(text: str) -> dict[str, str]:
+    """Быстро подбирает настроение/жанр/вокал из свободного текста темы."""
+    low = (text or "").lower()
+    mood = "auto"
+    for value, markers in _MOOD_HINTS:
+        if any(m in low for m in markers):
+            mood = value
+            break
+    genre = "auto"
+    for value, markers in _GENRE_HINTS:
+        if any(m in low for m in markers):
+            genre = value
+            break
+    vocal = "auto"
+    if any(m in low for m in ("инструментал", "минус", "без вокал", "instrumental")):
+        vocal = "instrumental"
+    elif any(m in low for m in ("женск", "девушк", "девочк", "тёт", "тет", "баба", "певиц", "женщин")):
+        vocal = "female"
+    elif any(m in low for m in ("мужск", "пацан", "мужик", "мужчин", "баритон", "бас ")):
+        vocal = "male"
+    return {"mood": mood, "genre": genre, "vocal": vocal}
+
+
+async def _auto_song_from_text(message: Message, state: FSMContext) -> None:
+    """Свободный текст в личке = сразу заказ песни (без /song и лишних кнопок)."""
+    if not message.from_user:
+        return
+    topic = re.sub(r"\s+", " ", message.text or "").strip()
+    chat_id = message.chat.id
+    user_id = message.from_user.id
+    if len(topic) < 2:
+        await _send(message.bot, chat_id, "🤔 Слишком коротко. Напиши тему хотя бы пару слов.")
+        return
+    if len(topic) > config.MAX_TOPIC_LEN:
+        await _send(
+            message.bot,
+            chat_id,
+            f"✂️ Тема длинновата ({len(topic)} симв.). Сократи до {config.MAX_TOPIC_LEN} символов.",
+        )
+        return
+    refusal = llm.is_disallowed(topic)
+    if refusal:
+        await _send(message.bot, chat_id, f"🚫 {_esc(refusal)}")
+        return
+    active = await db.get_active_task(user_id)
+    if active:
+        await _send(
+            message.bot,
+            chat_id,
+            f"⏳ Уже есть задача #{active['id']} в работе. /status — подробнее, /cancel — отменить.",
+            _task_kb(active["id"]),
+        )
+        return
+    used = await db.count_user_tasks_today(user_id)
+    if used >= config.DAILY_LIMIT:
+        await _send(
+            message.bot,
+            chat_id,
+            f"🎫 Лимит на сегодня исчерпан ({used}/{config.DAILY_LIMIT}). Возвращайся после полуночи по МСК.",
+        )
+        return
+    params = _infer_song_params(topic)
+    task_id = await db.create_task(
+        user_id=user_id,
+        chat_id=chat_id,
+        topic=topic,
+        mood=params["mood"],
+        genre=params["genre"],
+        vocal=params["vocal"],
+    )
+    await state.clear()
+    pos = await db.queue_position(task_id)
+    eta = "1–5 минут (вокал может дольше)" if pos <= 1 else "чуть дольше, пока идут задачи впереди"
+    await _send(
+        message.bot,
+        chat_id,
+        "🎼 <b>Принял! Беру в работу:</b>\n"
+        f"📝 Тема: <b>{_esc(topic)}</b>\n"
+        f"🎭 Настроение: {MOOD_LABEL.get(params['mood'], params['mood'])}\n"
+        f"🎸 Жанр: {GENRE_LABEL.get(params['genre'], params['genre'])}\n"
+        f"🎤 Вокал: {VOCAL_LABEL.get(params['vocal'], params['vocal'])}\n\n"
+        f"Задача #{task_id} в очереди (позиция {pos}). Обычно {eta}.\n"
+        "Хочешь выбрать параметры сам — /song. Отмена — /cancel.",
+        _task_kb(task_id),
+    )
+
+
+async def _maybe_ambient_banter(message: Message) -> None:
+    """Иногда встревает в групповой чат, когда слышит НЕУЮТНОЕ."""
+    if not message.text or not message.from_user or message.from_user.is_bot:
+        return
+    text = message.text.strip()
+    if not text or text.startswith("/"):
+        return
+    bot_username = (getattr(message.bot, "username", None) or "").lower()
+    low = text.lower()
+    directly = bool(bot_username and f"@{bot_username}" in low)
+    if not directly and message.reply_to_message and message.reply_to_message.from_user:
+        directly = message.reply_to_message.from_user.id == message.bot.id
+    if not banter.should_react(text, chat_id=message.chat.id, directly_addressed=directly):
+        return
+    quip = banter.pick_quip()
+    try:
+        await message.reply(quip)
+    except Exception:  # noqa: BLE001
+        try:
+            await _send(message.bot, message.chat.id, quip)
+        except Exception:  # noqa: BLE001
+            log.info("banter не удался в чате %s", message.chat.id)
 
 
 async def _send(
@@ -294,7 +430,8 @@ async def on_start(message: Message, state: FSMContext) -> None:
         f"Привет, <b>{name}</b>! 👋\n\n"
         "Я сочиняю песни по твоему запросу: ты пишешь тему, я присылаю готовый трек "
         "с обложкой и текстом. <b>Полностью бесплатно.</b>\n\n"
-        f"Жми кнопку ниже или /song. Лимит — {config.DAILY_LIMIT} песен в день.",
+        "Просто напиши тему сообщением — сразу возьму в работу. Или /song — "
+        f"выбрать настроение, жанр и вокал вручную. Лимит — {config.DAILY_LIMIT} песен в день.",
         _main_kb(),
     )
 
@@ -552,7 +689,7 @@ async def cb_go(cb: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     pos = await db.queue_position(task_id)
     await cb.answer("Принято!")
-    eta = "3–7 минут" if pos <= 1 else "чуть дольше, пока идут задачи впереди"
+    eta = "1–5 минут (вокал может дольше)" if pos <= 1 else "чуть дольше, пока идут задачи впереди"
     await _guarded_edit(
         cb,
         "✅ <b>Принято!</b>\n"
@@ -632,11 +769,38 @@ async def cb_abort(cb: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(F.text)
 async def on_free_text(message: Message, state: FSMContext) -> None:
+    if not message.from_user:
+        return
     if (message.text or "").startswith("/"):
         await _send(message.bot, message.chat.id, "Не знаю такую команду 🤔 Список — /help")
         return
-    if not message.from_user:
+
+    st = await state.get_state()
+    is_group = message.chat.type in ("group", "supergroup")
+
+    # В группах бот не делает песни из каждого сообщения: он либо продолжает
+    # форму /song (если она открыта), либо «слышит НЕУЮТНОЕ» и иногда встревает.
+    if is_group:
+        if st is not None:
+            draft = await _draft(state)
+            if st == SongForm.mood.state:
+                await _send(message.bot, message.chat.id, "Выбери настроение кнопкой ниже 👇", _choice_kb(MOODS, "mood"))
+            elif st == SongForm.genre.state:
+                await _send(message.bot, message.chat.id, "Выбери жанр кнопкой ниже 👇", _choice_kb(GENRES, "genre"))
+            elif st == SongForm.vocal.state:
+                await _send(message.bot, message.chat.id, "Выбери вокал кнопкой ниже 👇", _choice_kb(VOCALS, "vocal"))
+            elif st == SongForm.confirm.state and draft.get("topic"):
+                await _send(
+                    message.bot,
+                    message.chat.id,
+                    f"Подтверди заказ кнопкой 👇 (тема: {_esc(draft.get('topic', ''))})",
+                    _confirm_kb(),
+                )
+        else:
+            await _maybe_ambient_banter(message)
         return
+
+    # Личка: «как MOG-бот» — любое сообщение-тема сразу идёт в работу.
     active = await db.get_active_task(message.from_user.id)
     if active:
         text = _status_text(active)
@@ -644,16 +808,10 @@ async def on_free_text(message: Message, state: FSMContext) -> None:
             text += f"\nПозиция в очереди: {await db.queue_position(active['id'])}"
         await _send(message.bot, message.chat.id, text, _task_kb(active["id"]))
         return
-    st = await state.get_state()
     if st is not None:
         draft = await _draft(state)
         if st == SongForm.mood.state:
-            await _send(
-                message.bot,
-                message.chat.id,
-                "Выбери настроение кнопкой ниже 👇",
-                _choice_kb(MOODS, "mood"),
-            )
+            await _send(message.bot, message.chat.id, "Выбери настроение кнопкой ниже 👇", _choice_kb(MOODS, "mood"))
             return
         if st == SongForm.genre.state:
             await _send(message.bot, message.chat.id, "Выбери жанр кнопкой ниже 👇", _choice_kb(GENRES, "genre"))
@@ -669,12 +827,7 @@ async def on_free_text(message: Message, state: FSMContext) -> None:
                 _confirm_kb(),
             )
             return
-    await _send(
-        message.bot,
-        message.chat.id,
-        "Чтобы создать песню, напиши /song 🎵",
-        _main_kb(),
-    )
+    await _auto_song_from_text(message, state)
 
 
 # ------------------------------------------------------------------- воркер
