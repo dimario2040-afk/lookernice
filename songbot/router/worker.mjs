@@ -1,67 +1,37 @@
 /**
- * SongBot failover router (Cloudflare Worker, бесплатный план).
+ * SongBot webhook router (Cloudflare Worker, бесплатный план).
  *
- * Схема:
- *   Telegram webhook  ->  Worker  ->  активный бэкенд (Fly.io primary / Render standby)
+ * Схема: Telegram → Worker (постоянный URL) → Render /webhook/<secret>.
  *
- *  * Telegram шлёт апдейты на постоянный URL воркера: https://<worker>/webhook/<secret>
- *  * Worker проксирует POST на активный бэкенд (тот же путь /webhook/<secret> —
- *    секрет проверяет сам бэкенд через X-Telegram-Bot-Api-Secret-Token).
- *  * Если запрос к активному бэкенду не прошёл (сеть / 5xx) — пробует второй,
- *    а при успехе запоминает его активным в KV.
- *  * Cron Trigger раз в минуту проверяет /healthz primary: жив — active=primary;
- *    мёртв — active=standby и пингует standby, чтобы разбудить его (Render free).
+ * Render free засыпает через ~15 минут без трафика, а при пробуждении его
+ * edge первые десятки секунд отдаёт 502. Worker в течение ОДНОГО запроса
+ * Telegram (Telegram ждёт ~60с) повторяет попытки с нарастающей паузой —
+ * этого обычно хватает на холодный старт Render. Если не вышло, Worker
+ * отвечает 503, и Telegram сам доставит апдейт повторно по своему
+ * расписанию (drop_pending_updates=false на стороне бота).
  *
- * Переменные окружения (wrangler.toml [vars]):
- *   PRIMARY_URL  — https://<app>.fly.dev
- *   STANDBY_URL  — https://<songbot>.onrender.com
- * KV binding: STATE (ключ "active" = "primary" | "standby").
+ * Cron-пинга НЕТ сознательно: непрерывный /healthz-пинг держал бы Render
+ * бодрым 24/7 и сжигал бы общие 750 инстанс-часов Render free в месяц
+ * (их уже почти целиком ест MOG-бот). Бот просыпается от самого webhook.
+ *
+ * Env (wrangler.toml [vars]):
+ *   BACKEND_URL          — https://<songbot>.onrender.com (обязательный)
+ *   RETRY_BUDGET_MS      — бюджет ретраев на один запрос, по умолчанию 55000
+ *   RETRY_FIRST_DELAY_MS — пауза после 1-й попытки (по умолчанию 1500)
+ *   RETRY_MAX_DELAY_MS   — потолок паузы между попытками (по умолчанию 15000)
  */
 
-const ACTIVE_KEY = "active";
-const PRIMARY = "primary";
-const STANDBY = "standby";
-const HEALTHY_MAX_HB_AGE = 180; // секунд
+const DEFAULT_RETRY_BUDGET_MS = 55_000;
+const MAX_ATTEMPT_DELAY_MS = 15_000;
+const FIRST_ATTEMPT_DELAY_MS = 1_500;
 
-function baseUrl(env, name) {
-  const raw = name === PRIMARY ? env.PRIMARY_URL : env.STANDBY_URL;
-  return String(raw || "").trim().replace(/\/+$/, "");
+function backendUrl(env) {
+  return String(env.BACKEND_URL || "").trim().replace(/\/+$/, "");
 }
 
-async function getActive(env) {
-  try {
-    const v = await env.STATE.get(ACTIVE_KEY);
-    return v === STANDBY ? STANDBY : PRIMARY;
-  } catch (e) {
-    console.warn("songbot-router: STATE.get failed", e);
-    return PRIMARY;
-  }
-}
-
-async function setActive(env, name) {
-  try {
-    await env.STATE.put(ACTIVE_KEY, name);
-  } catch (e) {
-    console.warn("songbot-router: STATE.put failed", e);
-  }
-}
-
-async function probe(env, name, timeoutMs) {
-  const base = baseUrl(env, name);
-  if (!base) return false;
-  try {
-    const resp = await fetch(`${base}/healthz`, {
-      headers: { "user-agent": "songbot-router/1.0", accept: "application/json" },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!resp.ok) return false;
-    const data = await resp.json();
-    if (!data || data.ok !== true) return false;
-    if (typeof data.hb_age === "number" && data.hb_age > HEALTHY_MAX_HB_AGE) return false;
-    return true;
-  } catch (e) {
-    return false;
-  }
+function intEnv(env, name, fallback) {
+  const raw = Number(env[name]);
+  return Number.isFinite(raw) && raw > 0 ? raw : fallback;
 }
 
 function jsonResponse(data, status = 200) {
@@ -71,23 +41,8 @@ function jsonResponse(data, status = 200) {
   });
 }
 
-async function forwardTo(env, name, pathWithQuery, contentType, secretToken, body, timeoutMs) {
-  const base = baseUrl(env, name);
-  if (!base) return null;
-  const headers = new Headers();
-  headers.set("content-type", contentType || "application/json");
-  headers.set("user-agent", "songbot-router/1.0");
-  if (secretToken) headers.set("x-telegram-bot-api-secret-token", secretToken);
-  try {
-    return await fetch(`${base}${pathWithQuery}`, {
-      method: "POST",
-      headers,
-      body,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (e) {
-    return null;
-  }
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export default {
@@ -98,9 +53,8 @@ export default {
       return jsonResponse({
         ok: true,
         service: "songbot-router",
-        active: await getActive(env),
-        primary: baseUrl(env, PRIMARY),
-        standby: baseUrl(env, STANDBY),
+        version: 2,
+        backend: backendUrl(env),
       });
     }
 
@@ -108,41 +62,63 @@ export default {
       return jsonResponse({ ok: false, error: "not found" }, 404);
     }
 
+    const base = backendUrl(env);
+    if (!base) {
+      return jsonResponse({ ok: false, error: "BACKEND_URL is not configured" }, 500);
+    }
+
     const body = await request.arrayBuffer();
-    const contentType = request.headers.get("content-type") || "application/json";
-    const secretToken = request.headers.get("x-telegram-bot-api-secret-token") || "";
     const pathWithQuery = `${url.pathname}${url.search}`;
-    const active = await getActive(env);
-    const order = active === STANDBY ? [STANDBY, PRIMARY] : [PRIMARY, STANDBY];
+    const budget = intEnv(env, "RETRY_BUDGET_MS", DEFAULT_RETRY_BUDGET_MS);
+    const firstDelay = intEnv(env, "RETRY_FIRST_DELAY_MS", FIRST_ATTEMPT_DELAY_MS);
+    const maxDelay = intEnv(env, "RETRY_MAX_DELAY_MS", MAX_ATTEMPT_DELAY_MS);
+    const start = Date.now();
+    let attempt = 0;
+    let lastStatus = 0;
+    let lastError = "";
 
-    for (const name of order) {
-      const timeoutMs = name === PRIMARY ? 20000 : 55000;
-      const resp = await forwardTo(env, name, pathWithQuery, contentType, secretToken, body, timeoutMs);
-      if (!resp) continue;
-      if (resp.status >= 500) continue;
-      if (name !== active) await setActive(env, name);
-      return resp;
-    }
-    return jsonResponse({ ok: false, error: "no healthy backends" }, 503);
-  },
-
-  async scheduled(event, env, ctx) {
-    const primaryOk = await probe(env, PRIMARY, 8000);
-    if (primaryOk) {
-      if ((await getActive(env)) !== PRIMARY) {
-        await setActive(env, PRIMARY);
-        console.log("songbot-router: primary healthy -> active=primary");
+    while (Date.now() - start < budget) {
+      attempt += 1;
+      const headers = new Headers();
+      headers.set("content-type", request.headers.get("content-type") || "application/json");
+      headers.set("user-agent", "songbot-router/2.0");
+      const secret = request.headers.get("x-telegram-bot-api-secret-token");
+      if (secret) headers.set("x-telegram-bot-api-secret-token", secret);
+      try {
+        const resp = await fetch(`${base}${pathWithQuery}`, {
+          method: "POST",
+          headers,
+          body,
+        });
+        lastStatus = resp.status;
+        // 2xx/3xx/4xx от бэкенда — ответ по существу, ретраить нечего.
+        // 5xx (Render просыпается) — пробуем ещё в рамках бюджета.
+        if (resp.status < 500) return resp;
+        lastError = `backend ${resp.status}`;
+      } catch (e) {
+        lastStatus = 0;
+        lastError = String(e && e.message ? e.message : e).slice(0, 160);
       }
-      return;
+      const elapsed = Date.now() - start;
+      if (elapsed >= budget) break;
+      const delay = Math.min(
+        Math.max(firstDelay * attempt, firstDelay),
+        maxDelay,
+      );
+      await sleep(Math.min(delay, budget - elapsed));
     }
-    // Primary мёртв: сначала переключаем трафик, потом будим/проверяем standby.
-    if ((await getActive(env)) !== STANDBY) {
-      await setActive(env, STANDBY);
-      console.log("songbot-router: primary DOWN -> active=standby");
-    }
-    const standbyOk = await probe(env, STANDBY, 25000);
-    if (!standbyOk) {
-      console.warn("songbot-router: standby пока не отвечает (будится?) — попробуем в следующую минуту");
-    }
+
+    // Не разбудили за бюджет → 503: Telegram повторит доставку сам,
+    // а бэкенд к тому времени уже стартует от наших попыток.
+    return jsonResponse(
+      {
+        ok: false,
+        error: "backend not reachable (cold start?)",
+        attempts: attempt,
+        last_status: lastStatus,
+        last_error: lastError,
+      },
+      503,
+    );
   },
 };

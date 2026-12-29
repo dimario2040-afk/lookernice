@@ -123,6 +123,28 @@ ACESTEP_THINKING = _env("ACESTEP_THINKING", "0").lower() in ("1", "true", "yes",
 ACESTEP_STEPS = max(1, _int("ACESTEP_STEPS", 8))
 ACESTEP_COOLDOWN = max(5, _int("ACESTEP_COOLDOWN", 120))
 
+# --- ACE-Step 1.5 через ZeroGPU Space'ы Hugging Face (бесплатно, без карты) ---
+# Готовые gradio-приложения ACE-Step 1.5 (XL 4B turbo) на ZeroGPU. Квота
+# ZeroGPU считается на вызывающего (IP/токен), не на Space: анонимно ~2 мин
+# GPU/день, с бесплатным HF-токеном ~5 мин/день (сброс через 24ч после первого
+# запроса). Хендлер плейграунда запрашивает 180с GPU, поэтому при остатке
+# меньше генерация отклоняется до сброса. Токен также включает HF MusicGen.
+# Плейс-план делает наш LLM, поэтому LM-планировщик Space (thinking) выключен.
+ACESTEP_HF_ENABLED = _env("ACESTEP_HF_ENABLED", "1").lower() in ("1", "true", "yes", "on")
+ACESTEP_HF_SPACES = [
+    s.strip()
+    for s in _env(
+        "ACESTEP_HF_SPACES",
+        "ACE-Music/Ace-Step-v1.5,Kansasfan/ace-step-music-studio",
+    ).split(",")
+    if s.strip()
+]
+ACESTEP_HF_TOKEN = _env("ACESTEP_HF_TOKEN")  # пусто → берётся HF_TOKEN
+ACESTEP_HF_MODEL = _env("ACESTEP_HF_MODEL", "acestep-v15-xl-turbo")
+ACESTEP_HF_TIMEOUT = _float("ACESTEP_HF_TIMEOUT", 900.0)
+ACESTEP_HF_COOLDOWN = max(60, _int("ACESTEP_HF_COOLDOWN", 1800))
+ACESTEP_HF_QUOTA_COOLDOWN = max(60, _int("ACESTEP_HF_QUOTA_COOLDOWN", 3600))
+
 # --- LLM для текста песни ---------------------------------------------------
 # Порядок: Groq → Gemini → z.ai → OpenRouter → AIHubMix → DashScope.
 # Ключи те же, что у основного бота (см. корневой .env.example).

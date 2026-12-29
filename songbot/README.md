@@ -8,18 +8,23 @@
 
 ## Как получается звук (водопад)
 
-0. **ACE-Step 1.5** («своё суно», облачный Modal serverless GPU или локальный
-   REST API) — основной вокальный уровень: русский вокал, сложные стили
-   (индастриал-метал в духе Рамштайна, поп-шансон в духе Сердючки и др. —
-   см. `songbot/styles.py`). Включается переменной `ACESTEP_API_URL`
-   (например, HTTPS-эндпоинт Modal). Бесплатно в пределах $30/мес кредитов
-   Modal Starter; при недоступности уходит в cooldown и пропускается.
-1. **Suno** (неофициальный web API, пул cookie) — фолбэк, если ACE-Step не
-   настроен/упал. Если пул пуст или Suno требует капчу/кончились кредиты —
+0. **ACE-Step 1.5 — свой REST API** (опционально: Modal/локальный сервер).
+   Включается переменной `ACESTEP_API_URL`. Modal Starter даёт $30/мес кредитов,
+   **но требует привязанную карту** — поэтому сейчас этот уровень обычно
+   выключен (см. следующий пункт).
+1. **ACE-Step 1.5 через ZeroGPU Space'ы HF** («своё суно» без карты) — основной
+   вокальный уровень по умолчанию: готовые gradio-приложения ACE-Step 1.5
+   (XL 4B turbo) на Hugging Face, вызываются списком `ACESTEP_HF_SPACES`.
+   Русский вокал, сложные стили (индастриал-метал в духе Рамштайна,
+   поп-шансон в духе Сердючки — см. `songbot/styles.py`). Квота ZeroGPU
+   считается на вызывающего: ~2 мин GPU/день анонимно, ~5 мин/день с
+   бесплатным HF-токеном; при исчерпании — cooldown до сброса.
+2. **Suno** (неофициальный web API, пул cookie) — фолбэк, если нужен «настоящий»
+   Suno-звук. Если пул пуст или Suno требует капчу/кончились кредиты —
    уровень пропускается, аккаунт уходит в cooldown.
-2. **Hugging Face MusicGen** (если задан `HF_TOKEN`) — бесплатный облачный
+3. **Hugging Face MusicGen** (если задан `HF_TOKEN`) — бесплатный облачный
    инструментал по описанию стиля.
-3. **Локальный синтезатор** (чистый numpy, всегда работает, 1–6 секунд на CPU) —
+4. **Локальный синтезатор** (чистый numpy, всегда работает, 1–6 секунд на CPU) —
    аранжировка под жанр/настроение/BPM/тональность, MP3 через `lameenc`.
    Это **инструментал**: текст песни приходит отдельным сообщением, вокала нет.
 
@@ -29,47 +34,42 @@ Groq → Gemini → z.ai → OpenRouter → AIHubMix → DashScope. Если в�
 
 ## Архитектура надёжности (анти-отказыватель)
 
+Текущая схема — бюджет 0 ₽, без карт, один бэкенд:
+
 ```
-Telegram
-   │  webhook (постоянный URL)
-   ▼
-[ Cloudflare Worker router ]  ← cron раз в минуту проверяет /healthz
-   │  PRIMARY (всегда онлайн)            │  STANDBY (спит, будится запросом)
-   ▼                                     ▼
-Fly.io: melodycreate-bot.fly.dev     Render Free: <songbot>.onrender.com
-512 МБ + диск 1 ГБ (SQLite)          0.1 CPU / 512 МБ, без диска
-   │                                     │
-   └────────── оба умеют /webhook/<secret>, /healthz, /stats ─────────┘
+Telegram ──POST──▶ Cloudflare Worker (постоянный URL, бесплатно)
+                     │ ретраит внутри одного запроса (~55с),
+                     │ сглаживая холодный старт Render
+                     ▼
+                  Render Free: <songbot>.onrender.com
+                  (спит в простое; любое сообщение будит само)
 ```
 
-- **Primary — Fly.io** (рекомендуется). Машина `shared-cpu-1x/512MB` всегда включена,
-  постоянный том `/data` (SQLite переживает перезапуски), нет сна и лимита 750 часов.
-  На Free-плане Fly с привязанной картой дают **$5 usage/мес**, а 512 МБ + том 1 ГБ
-  стоят ~$3.84/мес → **фактически $0**. Деплоить нужно **одну** машину
-  (`--ha=false`), иначе Fly создаст две и выйдет за $5 (тогда Free-план
-  автоматически станет Developer и спишет весь месяц с первого цента).
-  Если 512 МБ мало — `memory = "1gb"` в `fly.toml` (≈$1.9/мес сверх $5).
-- **Standby — Render Free** (опционально). Обычно спит и не тратит 750 общих
-  инстанс-часов аккаунта (их почти все занимает MOG-бот). Просыпается, когда роутер
-  переключает на него трафик.
-- **Роутер — Cloudflare Worker** (`songbot/router/`). Бесплатный план, без карты.
-  Telegram шлёт апдейты на постоянный URL воркера; воркер проксирует на активный
-  бэкенд, при ошибке/5xx автоматически пробует второй и запоминает его в KV.
-  Cron-триггер раз в минуту проверяет `/healthz` primary (в т.ч. `hb_age` —
-  свежесть heartbeat процесса): жив → `active=primary`, мёртв → `active=standby`
-  и пинг standby, чтобы разбудить Render.
+- **Render Free** — единственный бэкенд. Спит через ~15 мин без трафика и
+  почти не тратит общие 750 инстанс-часов/мес (их почти целином занимает
+  MOG-бот). Холодный старт ~40–60с: первые секунды edge отдаёт 502.
+- **Роутер — Cloudflare Worker** (`songbot/router/`, бесплатный план, без
+  карты). Telegram шлёт апдейты на постоянный URL воркера. Воркер проксирует
+  `/webhook/<secret>` на Render и **внутри одного запроса** повторяет
+  попытки с нарастающей паузой — обычно этого хватает на холодный старт.
+  Не разбудил за ~55с → 503, и Telegram сам доставляет апдейт повторно
+  (`drop_pending_updates=false`).
+- **Cron-пинга нет сознательно**: непрерывный `/healthz` держал бы Render
+  бодрым 24/7 и сжигал бы 750 общих часов — тогда Render приостановил бы
+  ВСЕ free-сервисы аккаунта (включая MOG) до конца месяца.
+- **Дедупликация `update_id`** (таблица `processed_updates` в SQLite): при
+  ретраях Telegram/воркера один апдейт не обрабатывается дважды.
+- **Диагностика**: `/healthz` показывает очередь, провайдеров и Telegram-срез
+  (`tg`: pending, последняя ошибка доставки webhook).
 - **Вариант без Cloudflare** — `.github/workflows/songbot-failover.yml` +
-  `songbot/scripts/failover.py`: раз в 10 минут проверяет бэкенды и сам
-  переставляет webhook через Telegram Bot API (`getWebhookInfo`/`setWebhook`).
-  Работает без новых аккаунтов, но cron GitHub неточный (может опаздывать на
-  часы), поэтому это запасной вариант. Если задан `SONGBOT_WEBHOOK_URL` (роутер),
+  `songbot/scripts/failover.py`: cron GitHub неточный (опаздывает на часы),
+  поэтому это запасной вариант. Если задан `SONGBOT_WEBHOOK_URL` (роутер),
   workflow видит его и ничего не делает.
-- **Почему не round-robin между хостами?** У бота локальная SQLite (задачи, квоты,
-  /status). Round-robin размазал бы состояние по инстансам и сломал бы /status и
-  лимиты. Поэтому active-passive: весь трафик идёт на один живой бэкенд, второй
-  подхватывает только при отказе.
+- **Будущее**: если появится always-on хостинг (карта Fly.io $5/мес credit,
+  VPS, Oracle) — воркер легко расширяется до active/passive с KV, как в v1.
 
-Проверка вживую: `GET https://<worker>/router-status` → `{"ok":true,"active":"primary",...}`.
+Проверка вживую: `GET https://<worker>/router-status` →
+`{"ok":true,"service":"songbot-router","version":2,"backend":"https://<songbot>.onrender.com"}`.
 
 ## Быстрый старт: Fly.io (primary)
 
@@ -125,30 +125,61 @@ Dashboard → New → Web Service из этого же репозитория:
 ```powershell
 cd songbot\router
 npx wrangler login
-npx wrangler kv namespace create SONG_BOT_STATE
-# вставь id из вывода в wrangler.toml вместо PASTE_KV_NAMESPACE_ID_HERE
-# проверь PRIMARY_URL/STANDBY_URL в [vars] wrangler.toml
 npx wrangler deploy
+# URL воркера будет вида https://songbot-router.<твой-субдомен>.workers.dev
 ```
+
+KV-неймспейс и cron больше не нужны (один бэкенд, состояние не храним).
+Проверь `BACKEND_URL` в `wrangler.toml` — там адрес SongBot на Render.
 
 Затем:
 1. Узнай URL воркера: `https://songbot-router.<твой-субдомен>.workers.dev`.
-2. Задай на **обоих** бэкендах (Fly: `fly secrets set -a melodycreate-bot ...`,
-   Render: Env) одинаковые `SONGBOT_WEBHOOK_SECRET` и
-   `SONGBOT_WEBHOOK_URL=https://songbot-router.<субдомен>.workers.dev/webhook/<secret>`.
-   Токен воркеру не нужен: он просто проксирует путь `/webhook/<secret>` и заголовок
+2. Задай на Render (Env) `SONGBOT_WEBHOOK_URL`:
+   `https://songbot-router.<субдомен>.workers.dev/webhook/<SONGBOT_WEBHOOK_SECRET>`
+   — тот же секрет, что уже у бота. Токен воркеру не нужен: он просто
+   проксирует путь `/webhook/<secret>` и заголовок
    `X-Telegram-Bot-Api-Secret-Token`, который проверяет сам бэкенд.
-3. Перезапусти бэкенды (или передеплой) — бот сам вызовет `setWebhook` на URL воркера.
-   Проверка: `curl https://<worker>/router-status` → `{"ok":true,"active":"primary",...}`.
+3. Перезапусти/передеплой бэкенд — бот сам вызовет `setWebhook` на URL воркера.
+   Проверка: `curl https://<worker>/router-status` →
+   `{"ok":true,"service":"songbot-router","version":2,...}`.
 4. Чтобы GitHub-failover не конфликтовал с роутером, задай в GitHub vars
-   `SONGBOT_WEBHOOK_URL` тем же URL — workflow увидит его и пропустит переключение.
+   `SONGBOT_WEBHOOK_URL` тем же URL — workflow увидит его и пропустит
+   переключение.
 
-## Своё суно: ACE-Step 1.5 в облаке Modal (бюджет 0 ₽)
+## Своё суно бесплатно: ACE-Step 1.5 на ZeroGPU Space'ах HF
+
+Вокальные песни без карты и без своего GPU: бот ходит в публичные
+gradio-приложения ACE-Step 1.5 (XL 4B turbo) на Hugging Face.
+
+- **Список Space'ов** — `ACESTEP_HF_SPACES` (через запятую, пробуются по
+  очереди): флагман `ACE-Music/Ace-Step-v1.5` и рабочий форк
+  `Kansasfan/ace-step-music-studio`. Плейс (текст/BPM/тональность) делает
+  наш LLM-планировщик, встроенный LM-планировщик Space выключен.
+- **Квоты ZeroGPU** (считаются на вызывающего, сброс через 24ч после первого
+  использования): анонимно ~2 мин GPU/день (примерно одна песня),
+  бесплатный HF-аккаунт ~5 мин/день (2–4 песни), PRO 40 мин. Хендлер
+  запрашивает 180с GPU — при остатке меньше генерация отклоняется до
+  сброса, бот честно уходит в cooldown и водопад едет дальше.
+- **Поднять квоту бесплатно**: создай HF-аккаунт (email-верификация) →
+  https://huggingface.co/settings/tokens → токен «Read» → положи в
+  `ACESTEP_HF_TOKEN` (или общий `HF_TOKEN` — он же включает MusicGen).
+  Квота считается по токену бота, а не по твоему домашнему IP.
+- **Бонус на будущее**: бесплатный HF-аккаунт старше 30 дней может хостить
+  до 2 своих ZeroGPU Space'ов — туда можно задеплоить собственный
+  минималистичный ACE-Step Space (без очереди чужих пользователей).
+- Публичный флагман периодически лежит («Model not fully initialized» после
+  рестарта) — тогда бот автоматически пробует следующий Space из списка.
+
+## Своё суно: ACE-Step 1.5 в облаке Modal (опционально, нужна карта)
 
 Полностью серверная генерация с вокалом — ПК может быть выключен.
+**Важно**: Modal Starter требует привязанную карту; без карты даёт лишь
+разовые $1 кредитов (на 2026-12-29 воркспейс был отключён по исчерпании).
+Путь рабочий, если карта есть: одна 130-секундная песня на CPU 16 ядер
+обходится ~$0.08–0.12 из $30/мес.
 
 1. Зарегистрируйся на modal.com (Starter: $30 compute-кредитов каждый месяц,
-   карта не нужна) и один раз войди: `modal token new` (или
+   **карта обязательна**) и один раз войди: `modal token new` (или
    `uv tool install modal`, затем `modal token new`).
 2. Из корня репозитория:
    ```powershell
@@ -190,12 +221,18 @@ npx wrangler deploy
 | `SUNO_WAIT_SECONDS` / `SUNO_POLL_SECONDS` | `180` / `12` | ожидание и период опроса Suno |
 | `TWOCAPTCHA_KEY` / `RUCAPTCHA_KEY` | — | решение hCaptcha (платно, необязательно) |
 | `SUNO_HCAPTCHA_SITEKEY` | — | если автоопределение sitekey не сработает |
-| `ACESTEP_API_URL` | — | HTTPS-эндпоинт ACE-Step 1.5 (Modal) или `http://127.0.0.1:8001`; пусто = уровень выключен |
+| `ACESTEP_API_URL` | — | HTTPS-эндпоинт своего ACE-Step API (Modal/локальный `http://127.0.0.1:8001`); пусто = уровень выключен |
 | `ACESTEP_API_KEY` | — | Bearer-ключ ACE-Step API (секрет `songbot-ace` в Modal) |
 | `ACESTEP_MODEL` | `acestep-v15-xl-turbo` | DiT-модель ACE-Step (должна совпадать с `ACESTEP_CONFIG_PATH` на Modal) |
 | `ACESTEP_ENABLED` / `ACESTEP_COOLDOWN` | `1` / `120` | вкл/выкл и cooldown после ошибки (сек) |
 | `ACESTEP_TIMEOUT` / `ACESTEP_POLL_SECONDS` | `1200` / `5` | ожидание и период опроса задачи |
 | `ACESTEP_BATCH_SIZE` / `ACESTEP_THINKING` / `ACESTEP_STEPS` | `1` / `0` / `8` | параметры генерации |
+| `ACESTEP_HF_ENABLED` | `1` | уровень ACE-Step на ZeroGPU Space'ах HF |
+| `ACESTEP_HF_SPACES` | `ACE-Music/Ace-Step-v1.5,Kansasfan/ace-step-music-studio` | список Space'ов через запятую, пробуются по очереди |
+| `ACESTEP_HF_TOKEN` | — | HF-токен для ZeroGPU-квоты (пусто = `HF_TOKEN`, иначе анонимно ~2 мин GPU/день) |
+| `ACESTEP_HF_MODEL` | `acestep-v15-xl-turbo` | DiT-модель в Space (XL 4B turbo) |
+| `ACESTEP_HF_TIMEOUT` | `900` | таймаут генерации на Space (сек, с учётом очереди) |
+| `ACESTEP_HF_COOLDOWN` / `ACESTEP_HF_QUOTA_COOLDOWN` | `1800` / `3600` | cooldown Space после ошибки / всей квоты ZeroGPU (сек) |
 | `HF_TOKEN` | — | бесплатный токен Hugging Face для MusicGen |
 | `HF_MUSIC_MODELS` / `HF_TIMEOUT` | `facebook/musicgen-small,facebook/musicgen-medium` / `150` | HF MusicGen |
 | `GROQ_API_KEY`, `GEMINI_API_KEY`, `MODEL_API_KEY`, `AIHUBMIX_API_KEY`, `DASHSCOPE_API_KEY`, `OPENROUTER_API_KEY` | — | ключи LLM (общие с MOG) |
@@ -223,7 +260,7 @@ npx wrangler deploy
 | **Render Free** | 750 инстанс-часов/мес на весь workspace, 0.1 CPU/512MB | сон через 15 мин, эфемерный диск, при исчерпании 750ч **все** free-сервисы аккаунта приостанавливаются до конца месяца; MOG уже занимает почти все часы → годится только как спящий standby |
 | **Oracle Cloud Always Free** | ARM VM 4 ядра/24 ГБ RAM, 200 ГБ диска, навсегда | самая щедрая бесплатная VM, но регистрация с картой и частыми отказами |
 | **Google Cloud Free** | e2-micro VM (1 ГБ, 30 ГБ диск) в US-регионах или Cloud Run 180k vCPU-с/мес | нужен billing-аккаунт с картой; Cloud Run любит засыпать (scale-to-zero) |
-| **Hugging Face Spaces** | Docker Space: 2 vCPU/16 ГБ/RAM 50 ГБ диск | с 2026 Docker/Gradio Space требуют PRO (~$9/мес); бесплатно только 2 Gradio ZeroGPU Space — не для 24/7 бота |
+| **Hugging Face Spaces** | ZeroGPU: публичные Space'ы бесплатно (квота на вызывающего: ~2 мин GPU/день анонимно, ~5 мин с бесплатным аккаунтом) | не хостинг бота, а **бесплатный GPU-бэкенд** — им и пользуемся для ACE-Step; свой ZeroGPU Space можно хостить бесплатно (до 2 шт., аккаунт >30 дней) |
 | **Koyeb** | — | бесплатный тариф убран (Pro $29/мес + compute) |
 | **GitHub Actions** (репо публичный) | минуты бесплатно/без лимита | cron-расписания сильно опаздывают/пропускаются (наблюдали ~5 запусков/сутки вместо 144) → только как вспомогательный watchdog/деплой, не как хостинг |
 | **VPS** (Hetzner ~€4, Timeweb/Aeza ~200–300₽/мес) | 1–2 ГБ RAM, 24/7, Docker | платно, но самый предсказуемый вариант; можно держать и MOG, и SongBot на одной машине |
@@ -262,29 +299,35 @@ songbot/
   __main__.py        python -m songbot
   bot.py             aiogram: команды, FSM, клавиатуры, воркер, webhook/healthz, heartbeat
   config.py          env-конфиг (корневой .env и songbot/.env; Fly/Render авто-URL)
-  db.py              SQLite: tasks, suno_accounts, квоты
+  db.py              SQLite: tasks, suno_accounts, processed_updates, квоты
   llm.py             LLM-водопад текста + шаблонный автор + модерация
-  pipeline.py        водопад: Suno → HF → локальный синтез
+  pipeline.py        водопад: ACE-Step → ACE-HF (ZeroGPU) → Suno → HF → локальный синтез
   audio_utils.py     MP3/WAV нормализация, обложка
   providers/
+    ace.py           свой ACE-Step REST API (Modal/локальный)
+    ace_hf.py        ACE-Step на ZeroGPU Space'ах HF (gradio_client)
     suno.py          неофициальный Suno web API, пул cookie, 2captcha
     hf.py            HF Inference MusicGen
     local_synth.py   процедурный синтезатор на numpy
     base.py          типы провайдеров
   Dockerfile         образ для Fly.io / Docker (контекст сборки — songbot/)
   .dockerignore
-  fly.toml           Fly.io: 1 машина 512MB + том /data, всегда онлайн
+  fly.toml           Fly.io: 1 машина 512MB + том /data (опционально, с картой)
   render.yaml        пример Render-сервиса (standby)
   router/
-    worker.mjs       Cloudflare Worker: прокси + фейловер + cron health-check
-    wrangler.toml    конфиг воркера (KV, vars, cron)
+    worker.mjs       Cloudflare Worker v2: прокси + ретраи холодного старта
+    wrangler.toml    конфиг воркера (BACKEND_URL; cron/KV отключены сознательно)
     test_router.mjs  оффлайн-тесты роутера (node)
+    README.md        деплой воркера и подключение webhook
   scripts/
     fly_setup.ps1    one-time настройка Fly + GitHub secrets/vars
     failover.py      альтернативный анти-отказыватель через Telegram setWebhook
   tests/
     test_core.py
     test_failover.py
+    test_routing.py
+    test_ace_provider.py
+    test_ace_hf_provider.py
   requirements.txt
   README.md
 ```

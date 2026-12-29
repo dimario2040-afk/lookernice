@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS suno_accounts (
     last_error TEXT NOT NULL DEFAULT '',
     added_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS processed_updates (
+    update_id INTEGER PRIMARY KEY,
+    seen_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_processed_seen ON processed_updates(seen_at);
 """
 
 
@@ -198,6 +204,33 @@ async def requeue_stale_tasks() -> int:
     """После рестарта процесса задачи, зависшие в processing, возвращаем в очередь."""
     cur = await _conn().execute(
         "UPDATE tasks SET status='pending', started_at=0 WHERE status='processing'"
+    )
+    await _conn().commit()
+    return int(cur.rowcount or 0)
+
+
+# ------------------------------------------------------------- дедупликация
+
+
+async def mark_update_seen(update_id: int) -> bool:
+    """Отметить Telegram-апдейт обработанным.
+
+    True — видим впервые; False — дубликат (Telegram и роутер-воркер
+    доставляют один апдейт повторно при ретраях холодного старта).
+    """
+    cur = await _conn().execute(
+        "INSERT OR IGNORE INTO processed_updates (update_id, seen_at) VALUES (?, ?)",
+        (int(update_id), time.time()),
+    )
+    await _conn().commit()
+    return cur.rowcount == 1
+
+
+async def prune_processed_updates(older_than: float = 7 * 86400) -> int:
+    """Удалить записи о старых апдейтах (таблица не должна расти бесконечно)."""
+    cur = await _conn().execute(
+        "DELETE FROM processed_updates WHERE seen_at < ?",
+        (time.time() - float(older_than),),
     )
     await _conn().commit()
     return int(cur.rowcount or 0)

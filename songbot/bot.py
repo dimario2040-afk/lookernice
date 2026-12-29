@@ -33,6 +33,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler
 
 from . import audio_utils, banter, config, db, llm, pipeline
 from .providers.base import TaskCancelled
@@ -51,6 +52,34 @@ async def _heartbeat_loop() -> None:
     while True:
         _HB_TS = time.time()
         await asyncio.sleep(5.0)
+
+
+# Последний срез getWebhookInfo: pending/последняя ошибка доставки.
+# Обновляет фоновая _tg_diag_loop; /healthz отдаёт как есть.
+_TG_WEBHOOK: dict[str, Any] = {}
+
+
+async def _tg_diag_loop(bot: Bot) -> None:
+    """Раз в 5 минут спрашивает Telegram о состоянии webhook (для /healthz)."""
+    while True:
+        try:
+            info = await bot.get_webhook_info()
+            _TG_WEBHOOK.clear()
+            _TG_WEBHOOK.update(
+                {
+                    "url": info.url or "",
+                    "pending": int(info.pending_update_count or 0),
+                    "last_error": (info.last_error_message or "")[:120],
+                    "last_error_age": (
+                        round(time.time() - float(info.last_error_date), 0)
+                        if info.last_error_date
+                        else 0
+                    ),
+                }
+            )
+        except Exception:  # noqa: BLE001
+            log.warning("get_webhook_info не удался", exc_info=True)
+        await asyncio.sleep(300.0)
 
 
 @router.errors()
@@ -94,6 +123,7 @@ GENRE_LABEL = dict(GENRES)
 VOCAL_LABEL = dict(VOCALS)
 PROVIDER_LABEL = {
     "ace-step": "ACE-Step 1.5 (своё суно)",
+    "ace-hf": "ACE-Step 1.5 (HF ZeroGPU)",
     "suno": "Suno",
     "hf-musicgen": "HF MusicGen",
     "local-synth": "локальный синтез (демо)",
@@ -1018,6 +1048,51 @@ def _build_dispatcher() -> Dispatcher:
     return dp
 
 
+class DedupeWebhookHandler(SimpleRequestHandler):
+    """Webhook с дедупликацией update_id.
+
+    Telegram (и роутер-воркер перед ним) ретраят доставку, когда бэкенд
+    холодно стартует, поэтому один и тот же апдейт может прийти дважды.
+    Виденные update_id помечаются в БД (processed_updates); дубликат
+    молча ack'ается 200 без повторной обработки.
+    """
+
+    async def handle(self, request: object) -> object:
+        from aiohttp import web as _web
+
+        bot = await self.resolve_bot(request)
+        if not self.verify_secret(
+            request.headers.get("X-Telegram-Bot-Api-Secret-Token", ""), bot
+        ):
+            return _web.Response(body="Unauthorized", status=401)
+        try:
+            update = await request.json(loads=bot.session.json_loads)
+        except Exception:  # noqa: BLE001
+            return _web.json_response({}, dumps=bot.session.json_dumps)
+
+        update_id = 0
+        if isinstance(update, dict):
+            try:
+                update_id = int(update.get("update_id") or 0)
+            except (TypeError, ValueError):
+                update_id = 0
+        if update_id > 0:
+            try:
+                fresh = await db.mark_update_seen(update_id)
+            except Exception:  # noqa: BLE001
+                fresh = True  # при сбое БД лучше рискнуть повтором, чем потерять
+            if not fresh:
+                log.info("Дубликат апдейта %d — пропускаю", update_id)
+                return _web.json_response({}, dumps=bot.session.json_dumps)
+
+        feed_update_task = asyncio.create_task(
+            self._background_feed_update(bot=bot, update=update)
+        )
+        self._background_feed_update_tasks.add(feed_update_task)
+        feed_update_task.add_done_callback(self._background_feed_update_tasks.discard)
+        return _web.json_response({}, dumps=bot.session.json_dumps)
+
+
 async def _setup_bot(bot: Bot) -> None:
     try:
         from aiogram.types import BotCommand
@@ -1038,7 +1113,7 @@ async def _setup_bot(bot: Bot) -> None:
 async def _run_webhook(bot: Bot, dp: Dispatcher) -> None:
     from aiohttp import web
 
-    from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+    from aiogram.webhook.aiohttp_server import setup_application
 
     secret = config.WEBHOOK_SECRET_RAW
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", secret or ""):
@@ -1063,12 +1138,13 @@ async def _run_webhook(bot: Bot, dp: Dispatcher) -> None:
                 "queue": q,
                 "active": active,
                 "providers": pipeline.provider_health(),
+                "tg": _TG_WEBHOOK,
             }
         )
 
     app.router.add_get("/", health)
     app.router.add_get("/healthz", health)
-    SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=secret).register(app, path=hook_path)
+    DedupeWebhookHandler(dispatcher=dp, bot=bot, secret_token=secret).register(app, path=hook_path)
     setup_application(app, dp, bot=bot)
 
     runner = web.AppRunner(app)
@@ -1092,6 +1168,7 @@ async def _run_webhook(bot: Bot, dp: Dispatcher) -> None:
         return
 
     asyncio.create_task(_keepalive())
+    asyncio.create_task(_tg_diag_loop(bot))
     await asyncio.Event().wait()
 
 
@@ -1106,16 +1183,25 @@ async def main() -> None:
         )
     await db.init_db()
     requeued = await db.requeue_stale_tasks()
+    try:
+        pruned = await db.prune_processed_updates()
+    except Exception:  # noqa: BLE001
+        pruned = -1
     synced = await db.sync_suno_accounts()
     log.info(
-        "SongBot %s: лимит %d/день, LLM=%s, Suno-аккаунтов=%d, HF=%s, 2captcha=%s, переочередено=%d",
+        "SongBot %s: лимит %d/день, LLM=%s, Suno-аккаунтов=%d, HF=%s, 2captcha=%s, "
+        "ACE-HF=%s, переочередено=%d, дедуп-очищено=%s",
         config.APP_VERSION,
         config.DAILY_LIMIT,
         ", ".join(llm.targets_summary()[:6]) or "шаблон",
         synced,
         "вкл" if config.HF_TOKEN else "выкл",
         "вкл" if config.TWOCAPTCHA_KEY else "выкл",
+        (", ".join(config.ACESTEP_HF_SPACES) + ("" if config.ACESTEP_HF_TOKEN else " (аноним)"))
+        if (getattr(config, "ACESTEP_HF_ENABLED", False) and config.ACESTEP_HF_SPACES)
+        else "выкл",
         requeued,
+        pruned,
     )
 
     bot = Bot(token=config.TELEGRAM_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))

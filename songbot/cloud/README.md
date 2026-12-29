@@ -1,6 +1,12 @@
-# ACE-Step 1.5 на Modal (serverless CPU, scale-to-zero, $0 без карты)
+# ACE-Step 1.5 на Modal (serverless CPU, scale-to-zero)
 
-Деплой ACE-Step 1.5 как serverless-приложения на [Modal](https://modal.com)
+> **⚠️ Проверено 2026-12-29:** без привязанной карты Modal Starter даёт лишь разовые
+> **$1 кредитов** (не $30/мес); по их исчерпании workspace отключается. Путь рабочий
+> **только с картой** (можно поставить budget $30 и spend limit $0, чтобы ничего не
+> списывалось). Бесплатная альтернатива без карты — ACE-Step на ZeroGPU Space'ах HF
+> (см. `songbot/providers/ace_hf.py` и README).
+
+Деплой ACE-Step 1.5 как serverless-приложения на [Modal](https://modal.com).
 (тариф Starter: $30/мес бесплатных compute-кредитов, бюджет 0).
 
 - `ace_modal.py` — приложение Modal `songbot-ace` с функциями `download_models` и `api`.

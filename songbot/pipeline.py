@@ -1,11 +1,12 @@
-"""Водопад генерации: ACE-Step (своё суно) → Suno (cookie-пул) → HF MusicGen → локальный синтез.
+"""Водопад генерации: ACE-Step → ACE-Step HF (ZeroGPU) → Suno → HF MusicGen → локальный синтез.
 
 Гарантия: если всё внешнее не настроено/упало, песня всё равно будет — её
 отрисует локальный процедурный синтезатор. Пользователь никогда не платит.
 
 Роутер «умный»: помнит cooldown упавших/недоступных провайдеров и не долбит
-их каждую задачу; ACE-Step (Modal/локальный сервер) — главный вокальный
-уровень, остальные — фолбэки.
+их каждую задачу; вокальные уровни — ACE-Step (свой Modal/локальный REST API,
+если задан ACESTEP_API_URL) и его бесплатная версия на ZeroGPU Space'ах HF
+(без карты), остальные — фолбэки.
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ from typing import Awaitable, Callable
 
 from . import config, db
 from .llm import SongPlan
-from .providers import ace, hf, local_synth, suno
+from .providers import ace, ace_hf, hf, local_synth, suno
 from .providers.base import (
     ProviderError,
     ProviderUnavailable,
@@ -55,11 +56,13 @@ def provider_health() -> dict[str, str]:
     """Краткий срез для /healthz: какие провайдеры настроены и не в cooldown."""
     now = time.monotonic()
     ace_cfg = bool(config.ACESTEP_ENABLED and config.ACESTEP_API_URL)
+    ace_hf_cfg = bool(getattr(config, "ACESTEP_HF_ENABLED", False) and config.ACESTEP_HF_SPACES)
     suno_cfg = bool(config.SUNO_COOKIE or config.SUNO_COOKIES_RAW)
     hf_cfg = bool(config.HF_TOKEN)
     out: dict[str, str] = {}
     for name, configured in (
         ("ace-step", ace_cfg),
+        ("ace-hf", ace_hf_cfg),
         ("suno", suno_cfg),
         ("hf", hf_cfg),
         ("local-synth", True),
@@ -109,6 +112,36 @@ async def generate_song(
                 log.warning("ACE-Step не смог: %s", exc)
     else:
         log.info("ACE-Step пропущен: ACESTEP_API_URL не задан")
+
+    if await cancelled():
+        raise TaskCancelled()
+
+    # 0.5) ACE-Step через ZeroGPU Space'ы HF — бесплатный вокальный уровень
+    #      без карты (квота на вызывающего: ~2 мин GPU/день анонимно, ~5 мин
+    #      с бесплатным HF-токеном). Плейс делает наш LLM, thinking на Space
+    #      выключен. Квота/поломка Space → cooldown, ниже по водопаду.
+    if getattr(config, "ACESTEP_HF_ENABLED", False) and config.ACESTEP_HF_SPACES:
+        if _in_cooldown("ace-hf"):
+            log.info("ACE-Step HF пропущен: на cooldown")
+        else:
+            try:
+                result = await ace_hf.generate_ace_hf(plan, cancel_check=cancel_check)
+                _set_cooldown("ace-hf", 0)
+                log.info("Задача закрыта ACE-Step HF (ZeroGPU)")
+                return result
+            except TaskCancelled:
+                raise
+            except ProviderUnavailable as exc:
+                # Квота ZeroGPU / токен / все Space'ы на cooldown — не долбим.
+                _set_cooldown("ace-hf", config.ACESTEP_HF_QUOTA_COOLDOWN)
+                errors.append(str(exc))
+                log.warning("ACE-Step HF недоступен: %s", exc)
+            except ProviderError as exc:
+                _set_cooldown("ace-hf", max(30, config.ACESTEP_HF_COOLDOWN // 2))
+                errors.append(str(exc))
+                log.warning("ACE-Step HF не смог: %s", exc)
+    else:
+        log.info("ACE-Step HF пропущен: выключен или список Space'ов пуст")
 
     if await cancelled():
         raise TaskCancelled()

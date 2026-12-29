@@ -324,6 +324,25 @@ class DbTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats["done"], 1)
         self.assertEqual(await db.provider_counts(), {"suno": 1})
 
+    async def test_update_dedupe(self) -> None:
+        # Первый показ апдейта — True, повторная доставка того же update_id — False.
+        self.assertTrue(await db.mark_update_seen(100500))
+        self.assertFalse(await db.mark_update_seen(100500))
+        self.assertTrue(await db.mark_update_seen(100501))
+        # Старые записи вычищаются по возрасту.
+        await db.close_db()
+        import sqlite3
+
+        con = sqlite3.connect(config.DB_PATH)
+        con.execute("UPDATE processed_updates SET seen_at = ?", (time.time() - 30 * 86400,))
+        con.commit()
+        con.close()
+        await db.init_db(config.DB_PATH)
+        pruned = await db.prune_processed_updates()
+        self.assertEqual(pruned, 2)
+        # После очистки тот же update_id снова считается новым.
+        self.assertTrue(await db.mark_update_seen(100500))
+
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -335,6 +354,8 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         config.SUNO_COOKIE = ""
         self.old_ace_url = getattr(config, "ACESTEP_API_URL", "")
         config.ACESTEP_API_URL = ""
+        self.old_ace_hf = getattr(config, "ACESTEP_HF_ENABLED", True)
+        config.ACESTEP_HF_ENABLED = False
         pipeline.reset_cooldowns()
 
     async def asyncTearDown(self) -> None:
@@ -342,6 +363,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         config.DB_PATH = self.old_db
         config.SUNO_COOKIE = self.old_cookie
         config.ACESTEP_API_URL = self.old_ace_url
+        config.ACESTEP_HF_ENABLED = self.old_ace_hf
         pipeline.reset_cooldowns()
         self.tmp.cleanup()
 
@@ -396,7 +418,9 @@ class WorkerFlowTests(unittest.IsolatedAsyncioTestCase):
         await db.init_db(config.DB_PATH)
         self.old_cookie, self.old_hf = config.SUNO_COOKIE, config.HF_TOKEN
         self.old_ace_url = getattr(config, "ACESTEP_API_URL", "")
+        self.old_ace_hf = getattr(config, "ACESTEP_HF_ENABLED", True)
         config.SUNO_COOKIE, config.HF_TOKEN, config.ACESTEP_API_URL = "", "", ""
+        config.ACESTEP_HF_ENABLED = False
         pipeline.reset_cooldowns()
 
     async def asyncTearDown(self) -> None:
@@ -404,6 +428,7 @@ class WorkerFlowTests(unittest.IsolatedAsyncioTestCase):
         config.DB_PATH = self.old_db
         config.SUNO_COOKIE, config.HF_TOKEN = self.old_cookie, self.old_hf
         config.ACESTEP_API_URL = self.old_ace_url
+        config.ACESTEP_HF_ENABLED = self.old_ace_hf
         pipeline.reset_cooldowns()
         self.tmp.cleanup()
 
