@@ -71,10 +71,11 @@ class FakeClientFactory:
         self.plan = plan
         self.created: list[tuple[str, str | None]] = []
 
-    def __call__(self, space: str, hf_token: str | None = None, verbose: bool = False):
-        self.created.append((space, hf_token))
+    def __call__(self, space: str, token: str | None = None, verbose: bool = False):
+        self.verbose = verbose
+        self.created.append((space, token))
         result, exc = self.plan[space]
-        return FakeClient(FakePredictor(result=result, exc=exc), hf_token)
+        return FakeClient(FakePredictor(result=result, exc=exc), token)
 
 
 class AceHfProviderTests(unittest.IsolatedAsyncioTestCase):

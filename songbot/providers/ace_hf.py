@@ -201,10 +201,17 @@ def _extract_audio(result: Any) -> tuple[bytes, str]:
 
 
 def _predict_space(space: str, args: list[Any], token: str) -> Any:
-    """Синхронный вызов Space через gradio_client (работает в потоке)."""
+    """Синхронный вызов Space через gradio_client (работает в потоке).
+
+    В gradio_client 2.x параметр токена называется ``token`` (в 1.x был
+    ``hf_token``) — передаём только когда он есть.
+    """
     if _GradioClient is None:
         raise ProviderUnavailable("ace-hf: gradio_client не установлен")
-    client = _GradioClient(space, hf_token=token or None, verbose=False)
+    kwargs: dict[str, Any] = {"verbose": False}
+    if token:
+        kwargs["token"] = token
+    client = _GradioClient(space, **kwargs)
     return client.predict(*args, api_name="/generation_wrapper")
 
 
