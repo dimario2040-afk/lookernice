@@ -519,6 +519,20 @@ def build_ace_caption(
         lang_en = _LANG_TO_EN.get(lang_key, lang_key)
         _add_phrase(clauses, seen, caption_lower, f"{lang_en} lyrics")
 
+    # Продакшн/микс: то, что Suno обычно делает «из коробки» — читаемый
+    # вокал на переднем плане, полированный микс и динамический припев.
+    if vocal_key == "instrumental":
+        boost = ("polished radio-ready instrumental mix", "layered textures", "dynamic crescendo")
+    else:
+        boost = (
+            "clear intelligible lead vocal upfront",
+            "polished radio-ready mix",
+            "layered harmonies",
+            "crescendo into big chorus",
+        )
+    for part in boost:
+        _add_phrase(clauses, seen, caption_lower, part)
+
     # Дополнительные пожелания пользователя/планнера.
     extra_text = re.sub(r"\s+", " ", str(extra or "").strip())
     if extra_text:

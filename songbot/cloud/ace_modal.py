@@ -83,7 +83,12 @@ image = (
 API_ENV = {
     "ACESTEP_API_HOST": "0.0.0.0",
     "ACESTEP_API_PORT": str(API_PORT),
-    "ACESTEP_CONFIG_PATH": "acestep-v15-turbo",
+    # Основная модель — XL 4B turbo BF16 (качество ближе к Suno). 2B-модель
+    # acestep-v15-turbo остаётся в Volume как запасной вариант: чтобы её
+    # включить, поменяйте ACESTEP_CONFIG_PATH и ACESTEP_MODEL на неё.
+    # Второй слот не задаём: ленивая инициализация грузит оба handler'а в RAM
+    # (10 ГБ + 4.8 ГБ), а 32 ГБ на CPU нужны целиком под XL.
+    "ACESTEP_CONFIG_PATH": "acestep-v15-xl-turbo",
     "ACESTEP_LM_MODEL_PATH": "acestep-5Hz-lm-0.6B",
     "ACESTEP_LM_BACKEND": "pt",
     # CPU-режим: LM отключаем (DiT-only) — заметно быстрее и меньше RAM.
@@ -166,6 +171,28 @@ def download_models() -> None:
     print(f"[download_models] lm 0.6B: success={ok} msg={msg}", flush=True)
     if not ok:
         raise RuntimeError(f"Не удалось скачать acestep-5Hz-lm-0.6B: {msg}")
+
+    # XL 4B turbo BF16 (~10 ГБ) — качественный рывок относительно 2B.
+    # Официальные веса XL лежат в F32 (~20 ГБ), поэтому берём комьюнити-BF16
+    # marcorez8/acestep-v15-xl-turbo-bf16 (те же 4.987B параметров в bf16).
+    from huggingface_hub import snapshot_download
+
+    xl_dir = checkpoints / "acestep-v15-xl-turbo"
+    if not (xl_dir / "model.safetensors").exists():
+        print("[download_models] качаю XL BF16 (~10 ГБ)...", flush=True)
+        snapshot_download(
+            repo_id="marcorez8/acestep-v15-xl-turbo-bf16",
+            local_dir=str(xl_dir),
+        )
+    else:
+        print("[download_models] XL BF16 уже есть, пропускаю", flush=True)
+    # Код модели синхронизируем из репозитория (как это делает downloader).
+    try:
+        from acestep.model_downloader import _sync_model_code_files
+
+        _sync_model_code_files("acestep-v15-xl-turbo", checkpoints)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[download_models] sync XL code: {exc}", flush=True)
 
     # Явно фиксируем изменения Volume (контейнер может завершиться позже).
     models_vol.commit()

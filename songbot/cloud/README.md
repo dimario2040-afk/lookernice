@@ -8,13 +8,17 @@
   Modal без привязанной карты **не разрешает GPU** (`Please add a payment method
   to use L4/T4 GPU functions`), а CPU-функции работают без карты. `max_containers=1`,
   `min_containers=0`, `scaledown_window=120` (контейнер засыпает через 2 минуты простоя).
-  ACE-Step 1.5 в DiT-only режиме (`ACESTEP_INIT_LLM=false`, турбо 2B) генерит
-  60-секундную песню ~3–4.5 минуты; при желании и наличии карты можно вернуть `gpu="L4"`.
+  ACE-Step 1.5 в DiT-only режиме (`ACESTEP_INIT_LLM=false`, XL 4B turbo BF16)
+  генерит 60-секундную песню ~4–5 минут с учётом ленивой загрузки модели
+  (2B turbo — ~3–4.5 минуты); при желании и наличии карты можно вернуть `gpu="L4"`.
 - Модели лежат в Modal Volume `songbot-ace-models` (монтируется в `/models`),
   внутри контейнера `/opt/ace/checkpoints` — симлинк на `/models`.
 - API-сервер: официальный `python -m acestep.api_server` на `0.0.0.0:8001`.
-  Модели: DiT `acestep-v15-turbo` (LM `acestep-5Hz-lm-0.6B` лежит на Volume, но
-  в CPU-режиме отключён — метаданные передаёт наш LLM-планнер).
+  Основная DiT-модель — `acestep-v15-xl-turbo` (BF16, ~10 ГБ, качество ближе к
+  Suno). 2B `acestep-v15-turbo` остаётся в Volume как запасная (переключение —
+  `ACESTEP_CONFIG_PATH` в `API_ENV` и `ACESTEP_MODEL` в окружении бота). LM
+  `acestep-5Hz-lm-0.6B` лежит на Volume, но в CPU-режиме отключён —
+  метаданные (caption/lyrics/bpm/key/duration) передаёт наш LLM-планнер.
 
 ## 0. Подготовка (один раз)
 
@@ -40,9 +44,11 @@
 modal run songbot/cloud/ace_modal.py::download_models
 ```
 
-- Качает ~11.5 ГБ в Volume `songbot-ace-models` (`/models`): main-репозиторий
-  `ACE-Step/Ace-Step1.5` (turbo DiT, VAE, Qwen3-Embedding-0.6B, LM 1.7B)
-  + `acestep-5Hz-lm-0.6B`. Занимает ~10–30 минут, таймаут функции 2 часа.
+- Качает ~21.5 ГБ в Volume `songbot-ace-models` (`/models`): main-репозиторий
+  `ACE-Step/Ace-Step1.5` (turbo DiT 2B, VAE, Qwen3-Embedding-0.6B, LM 1.7B)
+  + `acestep-5Hz-lm-0.6B` + XL 4B turbo BF16
+  (`marcorez8/acestep-v15-xl-turbo-bf16`, ~10 ГБ). Занимает ~10–40 минут,
+  таймаут функции 2 часа.
 - Повторный запуск безопасен: существующие модели пропускаются.
 - Первая сборка образа (git clone + `uv sync` с torch cu128) занимает
   несколько минут и кешируется Modal.
@@ -101,22 +107,25 @@ curl.exe -X POST https://<workspace>--songbot-ace-api.modal.run/query_result ^
 | `ACESTEP_API_KEY` | ваш ключ | Modal Secret `songbot-ace` |
 | `ACESTEP_API_HOST` | `0.0.0.0` | `API_ENV` + флаг `--host 0.0.0.0` |
 | `ACESTEP_API_PORT` | `8001` | `API_ENV` + флаг `--port 8001` |
-| `ACESTEP_CONFIG_PATH` | `acestep-v15-turbo` | `API_ENV` |
+| `ACESTEP_CONFIG_PATH` | `acestep-v15-xl-turbo` | `API_ENV` |
 | `ACESTEP_LM_MODEL_PATH` | `acestep-5Hz-lm-0.6B` | `API_ENV` |
 | `ACESTEP_LM_BACKEND` | `pt` | `API_ENV` |
-| `ACESTEP_INIT_LLM` | `true` | `API_ENV` |
-| `ACESTEP_OFFLOAD_TO_CPU` | `true` | `API_ENV` |
+| `ACESTEP_INIT_LLM` | `false` (DiT-only, LM не грузим) | `API_ENV` |
+| `ACESTEP_DEVICE` | `cpu` | `API_ENV` |
+| `ACESTEP_OFFLOAD_TO_CPU` | `false` | `API_ENV` |
+| `ACESTEP_USE_FLASH_ATTENTION` | `false` | `API_ENV` |
 | `ACESTEP_NO_INIT` | `true` (ленивая загрузка) | `API_ENV` |
 | `ACESTEP_CHECKPOINTS_DIR` | `/models` | образ + `API_ENV` |
 | `ACESTEP_PROJECT_ROOT` | `/opt/ace` | образ + `API_ENV` |
 
-- `ACESTEP_OFFLOAD_TO_CPU=true` — безопасный дефолт; на L4 24 ГБ все модели
-  помещаются и без оффлоада, поэтому для ускорения генерации и снижения
-  расхода RAM/CPU можно поменять на `"false"` в `API_ENV` (и передеплоить).
+- `ACESTEP_MODEL` на стороне бота должен совпадать с `ACESTEP_CONFIG_PATH`
+  (сейчас `acestep-v15-xl-turbo`). Второй слот `ACESTEP_CONFIG_PATH2` не
+  задаём: ленивая инициализация грузит все слоты в RAM, а XL (10 ГБ) + 2B
+  (4.8 ГБ) на 32 ГБ CPU-контейнере не нужны одновременно.
 - `ACESTEP_NO_INIT=false` включает загрузку моделей на старте контейнера
   (тогда стоит увеличить `startup_timeout` у `@modal.web_server`).
 - `ACESTEP_LM_BACKEND=pt` выбран вместо `vllm`, чтобы не тянуть nano-vllm и
-  не ловить проблемы сборки/памяти на serverless L4.
+  не ловить проблемы сборки/памяти на serverless-контейнере.
 
 ## Кредиты $30/мес и экономия
 

@@ -155,8 +155,9 @@ npx wrangler deploy
    python songbot/scripts/orchestrate.py --all
    ```
    Скрипт сам: создаст секрет `songbot-ace` (случайный `ACESTEP_API_KEY`),
-   скачает веса ACE-Step 1.5 (2B turbo + LM 0.6B) на Modal Volume, задеплоит
-   `songbot/cloud/ace_modal.py` (L4, scale-to-zero, `max_containers=1`),
+   скачает веса ACE-Step 1.5 (XL 4B turbo BF16 + 2B turbo + LM 0.6B) на Modal
+   Volume, задеплоит `songbot/cloud/ace_modal.py` (CPU 16 ядер, scale-to-zero,
+   `max_containers=1`),
    пропишет `ACESTEP_API_URL` / `ACESTEP_API_KEY` в Render и запустит деплой
    бота, затем проверит `/healthz`.
 3. Отдельные шаги: `--modal-download`, `--modal-deploy`, `--render-push`,
@@ -191,9 +192,9 @@ npx wrangler deploy
 | `SUNO_HCAPTCHA_SITEKEY` | — | если автоопределение sitekey не сработает |
 | `ACESTEP_API_URL` | — | HTTPS-эндпоинт ACE-Step 1.5 (Modal) или `http://127.0.0.1:8001`; пусто = уровень выключен |
 | `ACESTEP_API_KEY` | — | Bearer-ключ ACE-Step API (секрет `songbot-ace` в Modal) |
-| `ACESTEP_MODEL` | `acestep-v15-turbo` | DiT-модель ACE-Step |
+| `ACESTEP_MODEL` | `acestep-v15-xl-turbo` | DiT-модель ACE-Step (должна совпадать с `ACESTEP_CONFIG_PATH` на Modal) |
 | `ACESTEP_ENABLED` / `ACESTEP_COOLDOWN` | `1` / `120` | вкл/выкл и cooldown после ошибки (сек) |
-| `ACESTEP_TIMEOUT` / `ACESTEP_POLL_SECONDS` | `300` / `5` | ожидание и период опроса задачи |
+| `ACESTEP_TIMEOUT` / `ACESTEP_POLL_SECONDS` | `1200` / `5` | ожидание и период опроса задачи |
 | `ACESTEP_BATCH_SIZE` / `ACESTEP_THINKING` / `ACESTEP_STEPS` | `1` / `0` / `8` | параметры генерации |
 | `HF_TOKEN` | — | бесплатный токен Hugging Face для MusicGen |
 | `HF_MUSIC_MODELS` / `HF_TIMEOUT` | `facebook/musicgen-small,facebook/musicgen-medium` / `150` | HF MusicGen |

@@ -55,8 +55,8 @@ class LyricsTests(unittest.TestCase):
     def test_fallback_plan_has_sections(self) -> None:
         plan = llm.fallback_plan("кот в дэт-метале", "absurd", "metal", "male")
         self.assertEqual(plan.preset, "metal")
-        self.assertIn("[Куплет 1]", plan.lyrics)
-        self.assertIn("[Припев]", plan.lyrics)
+        self.assertIn("[Verse 1]", plan.lyrics)
+        self.assertIn("[Chorus]", plan.lyrics)
         self.assertFalse(plan.instrumental)
 
     def test_fallback_instrumental(self) -> None:
@@ -68,6 +68,21 @@ class LyricsTests(unittest.TestCase):
     def test_disallowed(self) -> None:
         self.assertIsNotNone(llm.is_disallowed("как сделать бомбу из подручных средств"))
         self.assertIsNone(llm.is_disallowed("кот съел пельмени"))
+
+    def test_normalize_russian_section_tags(self) -> None:
+        raw = "[Куплет 1]\nРаз\n[Предприпев]\nДва\n[Припев]\nТри\n[Бридж]\nЧетыре\n[Аутро]\nПять"
+        out = llm._normalize_section_tags(raw)
+        self.assertIn("[Verse 1]", out)
+        self.assertIn("[Pre-Chorus]", out)
+        self.assertIn("[Chorus]", out)
+        self.assertIn("[Bridge]", out)
+        self.assertIn("[Outro]", out)
+        self.assertNotIn("Куплет", out)
+        self.assertNotIn("Припев", out)
+
+    def test_normalize_keeps_english_tags(self) -> None:
+        raw = "[Intro]\n(soft piano)\n[Verse 1]\nСтрока\n[Chorus]\nХук\n[Outro]"
+        self.assertEqual(llm._normalize_section_tags(raw), raw)
 
 
 class FakeSuno:
@@ -375,12 +390,16 @@ class WorkerFlowTests(unittest.IsolatedAsyncioTestCase):
         config.DB_PATH = os.path.join(self.tmp.name, "flow.db")
         await db.init_db(config.DB_PATH)
         self.old_cookie, self.old_hf = config.SUNO_COOKIE, config.HF_TOKEN
-        config.SUNO_COOKIE, config.HF_TOKEN = "", ""
+        self.old_ace_url = getattr(config, "ACESTEP_API_URL", "")
+        config.SUNO_COOKIE, config.HF_TOKEN, config.ACESTEP_API_URL = "", "", ""
+        pipeline.reset_cooldowns()
 
     async def asyncTearDown(self) -> None:
         await db.close_db()
         config.DB_PATH = self.old_db
         config.SUNO_COOKIE, config.HF_TOKEN = self.old_cookie, self.old_hf
+        config.ACESTEP_API_URL = self.old_ace_url
+        pipeline.reset_cooldowns()
         self.tmp.cleanup()
 
     async def test_process_task_delivers_audio_and_marks_done(self) -> None:

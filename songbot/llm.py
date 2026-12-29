@@ -220,16 +220,16 @@ def _key_for(label: str) -> str:
     return os.getenv(mapping.get(label, ""), "").strip()
 
 
-_SYSTEM_PROMPT = """Ты — автор песен и музыкальный продюсер. По запросу пользователя придумай короткую законченную песню.
+_SYSTEM_PROMPT = """Ты — автор песен, автор текста и музыкальный продюсер. По запросу пользователя придумай законченную песню.
 
 Верни СТРОГО один JSON-объект без markdown-обёртки и без комментариев:
 {
   "title": "название, до 60 символов",
   "style": "описание звучания на английском для генератора музыки: жанр, настроение, темп, инструменты, тип вокала; до 180 символов; без имён реальных артистов",
-  "lyrics": "текст песни с тегами [Куплет 1], [Припев], [Куплет 2], [Припев], [Бридж]; 2 куплета по 4 строки, припев 4 строки, бридж 2 строки; язык — язык запроса (по умолчанию русский); до 1800 символов",
+  "lyrics": "текст песни с АНГЛИЙСКИМИ метатегами секций в квадратных скобках: [Intro], [Verse 1], [Pre-Chorus], [Chorus], [Verse 2], [Chorus], [Bridge], [Outro]. 2 куплета по 4 строки, предприпев 2 строки, припев 4-6 строк, бридж 2-4 строки, outro 2 строки. В круглых скобках () — бэк-вокал или инструкции продюсера (например: (О-о-о), (crescendo into chorus), (fade out with piano), (guitar riff), (crowd chanting)). Текст — на языке запроса (по умолчанию русский); до 2400 символов",
   "preset": "один из: pop, rap, rock, metal, chanson, electronic, folk, disco, lofi",
   "style_key": "один из: rammstein, serdyuchka, pop, rap, rock, metal, chanson, electronic, folk, disco, lofi",
-  "ace_caption": "детальное описание звучания на английском для ACE-Step 1.5: жанр, инструменты, тембр и манера вокала, характер ритма, эпоха/продакшн; 25-45 слов; без имён реальных артистов",
+  "ace_caption": "детальное описание звучания на английском для ACE-Step 1.5: жанр, инструменты, тембр и манера вокала, характер ритма/грува, динамика аранжировки, продакшн и микс (clear upfront lead vocal, polished mix, wide stereo, layered harmonies); 25-45 слов; без имён реальных артистов",
   "language": "ISO-код языка вокала: ru, en, de, ...",
   "duration": 120,
   "bpm": 110,
@@ -237,12 +237,14 @@ _SYSTEM_PROMPT = """Ты — автор песен и музыкальный п�
   "instrumental": false
 }
 
-Правила:
-- Текст должен быть смешным/цепляющим/уместным запросу, с конкретными деталями из запроса. Без воды и канцелярита.
+Правила качества:
+- Лирика должна быть осмысленной и связной: реальные слова, никакого бреда/неологизмов/каши, никаких бессмысленных повторов. Каждая строка двигает историю или образ. Можно смешно/дерзко, но не случайный набор слов.
+- Рифма естественная, ритм строк примерно ровный (8–12 слогов). Припев — короткий, запоминающийся, с повторяющимся хуком. Предприпев нагнетает, припев — самая яркая часть.
+- Используй конкретные детали из запроса, живые сценки и образы, а не абстрактные «пламя, сталь, путь».
 - Для instrumental=true сделай lyrics пустой строкой "", а style опиши как инструментальную композицию.
-- Стиль (style) пиши по-английски, даже если текст русский.
-- Если в запросе просят «как Рамштайн / индастриал» — style_key=rammstein, тяжёлый маршевый индастриал-метал, низкий драматичный мужской вокал; если «как Сердючка / поп-шансон / весёлая эстрада» — style_key=serdyuchka, яркая эстрада с гармошкой и синтами, игривый артистичный вокал. В ace_caption описывай инструменты, тембр и продакшн, НЕ имена артистов.
-- language — язык текста песни; duration — реалистичная длительность в секундах (30–240), обычно 90–150.
+- Стиль (style) пиши по-английски, даже если текст русский. Метатеги секций — только английские.
+- Если в запросе просят «как Рамштайн / индастриал» — style_key=rammstein, тяжёлый маршевый индастриал-метал, низкий драматичный мужской вокал, рубленые императивы, тёмная театральная образность, скандируемый припев; если «как Сердючка / поп-шансон / весёлая эстрада» — style_key=serdyuchka, яркая эстрада с гармошкой и синтами, игривый артистичный вокал, бытовые сценки, ирония. В ace_caption описывай инструменты, тембр и продакшн, НЕ имена артистов.
+- language — язык текста песни; duration — реалистичная длительность в секундах (60–180), обычно 100–150.
 - Не упоминай реальных людей в оскорбительном/клеветническом ключе; не копируй тексты существующих песен.
 - Если запрос запрещён (секс с несовершеннолетними, инструкции по оружию/взрывчатке/терроризму, призывы к насилию/ненависти), верни {"refusal": "короткая причина на русском"}.
 - Никаких пояснений вокруг JSON."""
@@ -331,6 +333,37 @@ def _estimate_duration(lyrics: str, instrumental: bool) -> float:
     return float(max(35, min(240, round(20 + words / 1.6))))
 
 
+_SECTION_TAGS = (
+    (r"куплет", "Verse"),
+    (r"предприпев|пред-припев|пре-хорус|pre[- ]?chorus", "Pre-Chorus"),
+    (r"припев|chorus", "Chorus"),
+    (r"бридж|bridge", "Bridge"),
+    (r"интро|intro", "Intro"),
+    (r"аутро|outro", "Outro"),
+    (r"соло|solo", "Solo"),
+    (r"инструментал\w*|instrumental", "Instrumental"),
+    (r"финал|концовка|ending", "Outro"),
+)
+
+
+def _normalize_section_tags(lyrics: str) -> str:
+    """Переводит русские метатеги секций ``[Куплет 1]`` в английские ``[Verse 1]``.
+
+    ACE-Step обучен на английских тегах структуры; LLM иногда всё равно
+    отвечает по-русски, поэтому чиним это перед генерацией.
+    """
+    def repl(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        low = inner.lower()
+        num = re.search(r"\d+", inner)
+        for pattern, en in _SECTION_TAGS:
+            if re.search(pattern, low):
+                return f"[{en}{' ' + num.group(0) if num else ''}]"
+        return match.group(0)
+
+    return re.sub(r"\[([^\[\]\n]{1,32})\]", repl, lyrics or "")
+
+
 def _coerce_plan(raw: dict[str, Any], topic: str, mood: str, genre: str, vocal: str) -> SongPlan | None:
     if raw.get("refusal"):
         raise PlanRefusal(str(raw["refusal"])[:300])
@@ -347,6 +380,8 @@ def _coerce_plan(raw: dict[str, Any], topic: str, mood: str, genre: str, vocal: 
         lyrics = lyrics if lyrics and lyrics != '""' else ""
     if not instrumental and len(lyrics) < 20:
         return None
+    if lyrics:
+        lyrics = _normalize_section_tags(lyrics)
     title = title[:80]
     style = style[:200]
     lyrics = lyrics[:4000]
@@ -467,6 +502,69 @@ async def _call_target(
     return _extract_json(str(content or ""))
 
 
+_EDITOR_PROMPT = """Ты — музыкальный редактор. Тебе дают песню (JSON с полями title, style, lyrics, preset, style_key, ace_caption, language, duration, bpm, key, instrumental). Твоя работа — сделать её лучше перед генерацией музыки (ACE-Step).
+
+Что правим:
+- lyrics: только осмысленный, связный, естественный текст без бреда, каши и выдуманных слов. Живые детали, сцены, образы, понятная история. Естественная рифма, ровный ритм строк (8–12 слогов), сильный запоминающийся припев с повторяющимся хуком. Не пиши абстрактную «пламень-сталь-путь».
+- Структура лирики: АНГЛИЙСКИЕ метатеги секций [Intro], [Verse 1], [Pre-Chorus], [Chorus], [Verse 2], [Chorus], [Bridge], [Outro]. 2 куплета, предприпев, припев, бридж, outro. В круглых скобках () — бэки и инструкции (например: (О-о-о), (crescendo into chorus), (fade out with piano)).
+- ace_caption: по-английски, жанр, инструменты, тембр вокала, ритм/грув, динамика, продакшн и микс (clear upfront lead vocal, polished mix, wide stereo, layered harmonies). Без имён реальных артистов. 25-45 слов.
+- Сохрани тему, язык, preset, style_key, bpm, key, instrumental, примерную duration. Название можно сделать цепче.
+
+Верни СТРОГО один JSON-объект с теми же полями, без комментариев. Если текст совсем неприемлем — верни {"refusal": "короткая причина"}.
+"""
+
+
+async def _refine_with_editor(
+    session: aiohttp.ClientSession,
+    label: str,
+    base: str,
+    model: str,
+    plan: SongPlan,
+    topic: str,
+    mood: str,
+    genre: str,
+    vocal: str,
+    timeout: float,
+) -> SongPlan | None:
+    """Второй проход LLM-редактора: лирика/капшен получше (writer → editor)."""
+    if timeout < 2.0:
+        return None
+    draft = {
+        "title": plan.title,
+        "style": plan.style,
+        "lyrics": plan.lyrics,
+        "preset": plan.preset,
+        "style_key": plan.style_key,
+        "ace_caption": plan.ace_caption,
+        "language": plan.language,
+        "duration": plan.duration,
+        "bpm": plan.bpm,
+        "key": plan.key,
+        "instrumental": plan.instrumental,
+    }
+    messages = [
+        {"role": "system", "content": _EDITOR_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"Тема заказа: {topic}\n"
+                f"Настроение: {MOOD_RU.get(mood, mood or 'авто')}\n"
+                f"Жанр: {GENRE_RU.get(genre, genre or 'авто')}\n"
+                f"Вокал: {VOCAL_RU.get(vocal, vocal or 'авто')}\n\n"
+                f"Исходный JSON:\n{json.dumps(draft, ensure_ascii=False)}"
+            ),
+        },
+    ]
+    raw = await _call_target(session, label, base, model, messages, timeout)
+    if raw is None:
+        return None
+    refined = _coerce_plan(raw, topic, mood, genre, vocal)
+    if refined is None:
+        return None
+    refined.source = f"{plan.source}+polish"
+    return refined
+
+
 async def generate_plan(topic: str, mood: str, genre: str, vocal: str) -> SongPlan:
     """Генерирует план песни. Бросает PlanRefusal на запрещённый запрос."""
     refusal = is_disallowed(topic)
@@ -497,6 +595,28 @@ async def generate_plan(topic: str, mood: str, genre: str, vocal: str) -> SongPl
                     raise
                 if plan is not None:
                     plan.source = f"llm:{label}/{model}"
+                    # Второй проход: редактор улучшает лирику и caption.
+                    try:
+                        left = deadline - time.monotonic()
+                        refined = await _refine_with_editor(
+                            session,
+                            label,
+                            base,
+                            model,
+                            plan,
+                            topic,
+                            mood,
+                            genre,
+                            vocal,
+                            min(timeout, max(0.0, left)),
+                        )
+                    except PlanRefusal:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        log.info("Редактор не смог (%s) — беру черновик", exc)
+                        refined = None
+                    if refined is not None:
+                        plan = refined
                     log.info("Текст песни: %s (%s)", plan.source, plan.title)
                     return plan
         log.warning("Все LLM недоступны — падаю на шаблонного автора")
@@ -549,29 +669,35 @@ def fallback_plan(topic: str, mood: str, genre: str, vocal: str) -> SongPlan:
     else:
         hook = t.upper() if len(t) <= 28 else t
         lyrics = (
-            "[Куплет 1]\n"
+            "[Intro]\n"
+            "(soft piano intro)\n\n"
+            "[Verse 1]\n"
             f"Начинается всё с простого: {t},\n"
             "И уже не свернуть с пути,\n"
             "Кто-то верит, кто-то смеётся,\n"
             "А попробуй-ка не уйти.\n\n"
-            "[Припев]\n"
+            "[Pre-Chorus]\n"
+            "(building drums)\n\n"
+            "[Chorus]\n"
             f"{hook},\n"
             "Это громче, чем слова,\n"
             f"{hook},\n"
             "И кружится голова.\n\n"
-            "[Куплет 2]\n"
+            "[Verse 2]\n"
             "День закончится, как обычно,\n"
             "Но останется этот след,\n"
             "И над городом, как в открытке,\n"
             "Загорится неоном свет.\n\n"
-            "[Припев]\n"
+            "[Chorus]\n"
             f"{hook},\n"
             "Это громче, чем слова,\n"
             f"{hook},\n"
             "И кружится голова.\n\n"
-            "[Бридж]\n"
+            "[Bridge]\n"
             "Пусть всё будет, как будет,\n"
-            "А мы споём ещё раз.\n"
+            "А мы споём ещё раз.\n\n"
+            "[Outro]\n"
+            "(fade out with piano)\n"
         )
     language = "ru" if _contains_cyrillic(lyrics) or _contains_cyrillic(topic) else "en"
     style_key = ""
