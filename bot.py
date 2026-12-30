@@ -716,8 +716,15 @@ SIMPLE_PROMPT_SOFT = """Ты — автор добрых дружеских ша
 """
 
 
-def _simple_call(system_prompt: str, photo_b64: str, metrics_text: str):
+def _simple_call(
+    system_prompt: str, photo_b64: str, metrics_text: str, context: str = ""
+):
     """Один вызов simple-слоя. Может кинуть исключение (в т.ч. 1301 фильтр)."""
+    prefix = f"КОНТЕКСТ НОВОГО ВЕРДИКТА: {context}\n\n" if context else ""
+    user_text = (
+        f"{prefix}Замеры для ориентира (не озвучивай цифры): {metrics_text}\n\n"
+        "Не забудь первую строку FACE: yes|no, потом — разбор по схеме."
+    )
     messages = [
         {"role": "system", "content": system_prompt},
         {
@@ -729,8 +736,7 @@ def _simple_call(system_prompt: str, photo_b64: str, metrics_text: str):
                 },
                 {
                     "type": "text",
-                    "text": f"Замеры для ориентира (не озвучивай цифры): {metrics_text}\n\n"
-                    "Не забудь первую строку FACE: yes|no, потом — разбор по схеме.",
+                    "text": user_text,
                 },
             ],
         },
@@ -748,7 +754,9 @@ def _extract_text(resp) -> tuple[str, str]:
         return "", ""
 
 
-def analyze_simple(photo_bytes: bytes, metrics_text: str) -> tuple[str, bool | None]:
+def analyze_simple(
+    photo_bytes: bytes, metrics_text: str, context: str = ""
+) -> tuple[str, bool | None]:
     """Короткий разбор простыми словами (первый слой выдачи).
 
     Китайский фильтр (1301) иногда режет дерзкий промпт — тогда повторяем
@@ -758,13 +766,13 @@ def analyze_simple(photo_bytes: bytes, metrics_text: str) -> tuple[str, bool | N
 
     b64 = base64.b64encode(photo_bytes).decode("utf-8")
     try:
-        resp = _simple_call(SIMPLE_PROMPT, b64, metrics_text)
+        resp = _simple_call(SIMPLE_PROMPT, b64, metrics_text, context)
     except Exception as exc:  # noqa: BLE001
         err = str(exc)
         if any(m in err for m in ("1301", "contentFilter", "content_filter", "不安全")):
             log.warning("simple отфильтрован (1301), повторяю с мягким промптом")
             try:
-                resp = _simple_call(SIMPLE_PROMPT_SOFT, b64, metrics_text)
+                resp = _simple_call(SIMPLE_PROMPT_SOFT, b64, metrics_text, context)
             except Exception as exc2:  # noqa: BLE001
                 log.warning("soft тоже не прошёл: %s", str(exc2)[:200])
                 raise
@@ -2456,6 +2464,46 @@ async def _do_reroll(msg: Message, user_id: int) -> None:
     except Exception:  # noqa: BLE001
         log.exception("reroll card failed")
         await msg.answer(f"🔄 Реролл: было {_fmt(prev)} → стало {_fmt(score)} ({tier})")
+
+    # 🧠 Обновляем не только цифры, но и описание: новый вердикт под новый балл/тир.
+    metrics_text = data[1] if len(data) > 1 else ""
+    status_msg = None
+    try:
+        status_msg = await msg.answer("🧠 Пересчитываю судьбу после реролла…")
+    except Exception:  # noqa: BLE001
+        status_msg = None
+    new_text = ""
+    try:
+        ctx = (
+            f"Это платный переролл того же фото. Новый МОГ: {_fmt(score)} ({tier}), "
+            f"было {_fmt(prev)}. Перепиши разбор ЗАНОВО в настроении нового тира: "
+            "для Common/Rare — дружеский подкол, для Epic — уверенное «почти топ», "
+            "для Legendary/Mythic — восторг и возвышение. Не упоминай цифры, баллы, "
+            "переролл и прошлый разбор. Не повторяй формулировки."
+        )
+        async with _VLM_SEM:
+            new_text, _face = await asyncio.to_thread(
+                analyze_simple, raw, metrics_text, ctx
+            )
+    except Exception:  # noqa: BLE001 — реролл уже оплачен, карточка уже ушла
+        log.exception("reroll vlm text failed")
+        new_text = ""
+    finally:
+        if status_msg is not None:
+            try:
+                await status_msg.delete()
+            except Exception:  # noqa: BLE001
+                pass
+    if new_text:
+        try:
+            await msg.answer(
+                new_text
+                + f"\n\n🎲 <b>МОГ {_fmt(score)} · {tier}</b> — новый вердикт после реролла",
+                parse_mode="HTML",
+                reply_markup=await _card_keyboard_for(user_id),
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("reroll text send failed")
 
 
 # ------------------------------------------------------- ванити-Студия (35 ⭐)
