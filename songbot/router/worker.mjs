@@ -1,19 +1,27 @@
 /**
- * SongBot webhook router (Cloudflare Worker, бесплатный план). v4
+ * SongBot webhook router (Cloudflare Worker, бесплатный план). v5
  *
- * Ключевая идея: Telegram НИКОГДА не ждёт спящий Render.
+ * Ключевая идея: Telegram НИКОГДА не ждёт спящий Render, а тёплый Render
+ * получает апдейт мгновенно.
  *
  *  - POST /webhook/<secret>:
  *      * проверяем X-Telegram-Bot-Api-Secret-Token == WEBHOOK_SECRET;
  *      * кладём апдейт в KV (inbox:<update_id>, TTL 24ч; повтор по тому же
  *        update_id просто перезаписывает ключ — идемпотентно);
  *      * МГНОВЕННО отвечаем 200 Telegram (pending не растёт, ошибок нет);
- *      * в ctx.waitUntil параллельно пытаемся доставить на Render (тёплый —
- *        доставится сразу);
- *  - cron каждую минуту (если есть флаг inbox_flag):
- *      * забирает inbox:* и POSTит на Render /webhook/<secret> с ретраями,
- *        пока Render просыпается (cold start 40-90с); 2xx/4xx → удаляем;
- *        таймаут/5xx → повтор в следующий cron;
+ *      * в ctx.waitUntil доставляем ИМЕННО ЭТОТ апдейт напрямую на Render
+ *        (без KV.list!): тёплый Render отвечает за ~0.2с → ключ удаляется;
+ *        флаг inbox_flag при успехе не трогаем вообще;
+ *      * если Render спит/5xx/таймаут: ставим inbox_flag = timestamp (чтобы
+ *        cron подхватил), показываем «просыпаюсь»/typing и ретраим в рамках
+ *        быстрого бюджета; не успели — апдейт остаётся в KV до cron;
+ *  - cron каждую минуту:
+ *      * читает inbox_flag (дешёвое чтение; нет флага — KV.list не вызываем,
+ *        чтобы не жечь лимит 1000 list/сутки и не зависеть от кеша списка);
+ *      * если флаг есть — list inbox:* и доставляет с ретраями до ~85с,
+ *        пока Render просыпается; 2xx/4xx → ключ удаляется;
+ *      * флаг снимается только если список пуст И флаг старше 3 минут —
+ *        запас на eventual consistency KV list (иначе можно потерять ключ);
  *  - POST /defer + cron: отложенные задачи (квота ZeroGPU и т.п.) в KV
  *    deferred:<sid> → в срок будим Render и POST /internal/resume;
  *  - GET / /router-status — статус.
@@ -25,6 +33,7 @@
  *   INBOX_CRON_BUDGET_MS   — сколько cron-запуск ждёт холодный старт (85000)
  *   INBOX_FAST_BUDGET_MS   — быстрая попытка после ответа Telegram (25000)
  *   INBOX_RETRY_WAIT_MS    — пауза между ретраями доставки (8000)
+ *   INBOX_FLAG_HOLD_MS     — сколько держать флаг после последней попытки (180000)
  *   RESUME_WAIT_MS         — пауза между попытками доставки deferred (20000)
  */
 
@@ -88,20 +97,73 @@ async function forwardUpdate(env, base, item, timeoutMs) {
   }
 }
 
-/** Доставить накопившиеся inbox:*-апдейты в пределах бюджета времени. */
+/** Пометить, что есть недоставленный inbox (значение — timestamp для очистки). */
+async function markInboxPending(env) {
+  if (!env.STATE) return;
+  try {
+    await env.STATE.put(INBOX_FLAG, String(Date.now()), {
+      expirationTtl: INBOX_TTL_SECONDS,
+    });
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+/**
+ * Доставить один апдейт в пределах дедлайна. Успех → удалить KV-ключ.
+ * Неудача → inbox остаётся в KV + ставится флаг для cron.
+ */
+async function deliverItem(env, base, key, item, deadline, retryWait) {
+  let marked = false;
+  let notified = false;
+  while (Date.now() < deadline) {
+    const left = deadline - Date.now();
+    const res = await forwardUpdate(
+      env,
+      base,
+      item,
+      Math.min(15000, Math.max(5000, left)),
+    );
+    if (res.handled) {
+      try {
+        await env.STATE.delete(key);
+      } catch (e) {
+        /* ignore */
+      }
+      return true;
+    }
+    // Бэкенд спит/грузится: сохраняем флаг для cron и показываем статус.
+    if (!marked) {
+      marked = true;
+      await markInboxPending(env);
+    }
+    if (item.chat_id) {
+      if (!notified) {
+        notified = true;
+        await tgCall(env, "sendMessage", {
+          chat_id: item.chat_id,
+          text: "⏳ Секунду, просыпаюсь после сна (~40–60 сек) — сейчас отвечу…",
+        });
+      }
+      await tgCall(env, "sendChatAction", {
+        chat_id: item.chat_id,
+        action: "typing",
+      });
+    }
+    const rest = deadline - Date.now();
+    if (rest <= 0) break;
+    await sleep(Math.min(retryWait, rest));
+  }
+  if (!marked) await markInboxPending(env);
+  return false;
+}
+
+/** Cron: доставить накопившиеся inbox:*-апдейты в пределах бюджета времени. */
 async function drainInbox(env, base, budgetMs) {
   if (!env.STATE || !base) return;
   const retryWait = intEnv(env, "INBOX_RETRY_WAIT_MS", 8000);
   const deadline = Date.now() + budgetMs;
   const listing = await env.STATE.list({ prefix: INBOX_PREFIX });
-  if (!listing.keys.length) {
-    try {
-      await env.STATE.delete(INBOX_FLAG);
-    } catch (e) {
-      /* ignore */
-    }
-    return;
-  }
   for (const key of listing.keys) {
     const raw = await env.STATE.get(key.name);
     if (!raw) continue;
@@ -112,49 +174,16 @@ async function drainInbox(env, base, budgetMs) {
       item = null;
     }
     if (!item || !item.path || !item.body) {
-      await env.STATE.delete(key.name);
+      try {
+        await env.STATE.delete(key.name);
+      } catch (e) {
+        /* ignore */
+      }
       continue;
     }
-    let notified = false;
-    while (Date.now() < deadline) {
-      const left = deadline - Date.now();
-      const res = await forwardUpdate(
-        env,
-        base,
-        item,
-        Math.min(15000, Math.max(5000, left)),
-      );
-      if (res.handled) {
-        await env.STATE.delete(key.name);
-        break;
-      }
-      // Бэкенд спит/грузится: показываем пользователю статус «просыпаюсь».
-      if (item.chat_id) {
-        if (!notified) {
-          notified = true;
-          await tgCall(env, "sendMessage", {
-            chat_id: item.chat_id,
-            text: "⏳ Секунду, просыпаюсь после сна (~40–60 сек) — сейчас отвечу…",
-          });
-        }
-        await tgCall(env, "sendChatAction", {
-          chat_id: item.chat_id,
-          action: "typing",
-        });
-      }
-      const rest = deadline - Date.now();
-      if (rest <= 0) break;
-      await sleep(Math.min(retryWait, rest));
-    }
     if (Date.now() >= deadline) return; // остальное — в следующий cron
-  }
-  const remain = await env.STATE.list({ prefix: INBOX_PREFIX });
-  if (!remain.keys.length) {
-    try {
-      await env.STATE.delete(INBOX_FLAG);
-    } catch (e) {
-      /* ignore */
-    }
+    await deliverItem(env, base, key.name, item, deadline, retryWait);
+    if (Date.now() >= deadline) return;
   }
 }
 
@@ -191,7 +220,7 @@ export default {
       return jsonResponse({
         ok: true,
         service: "songbot-router",
-        version: 4,
+        version: 5,
         backend: backendUrl(env),
       });
     }
@@ -282,18 +311,22 @@ export default {
       : `${INBOX_PREFIX}rnd_${crypto.randomUUID()}`;
     const item = { path: pathWithQuery, secret, ct, body: bodyText, chat_id: chatId };
     await env.STATE.put(key, JSON.stringify(item), { expirationTtl: INBOX_TTL_SECONDS });
-    try {
-      await env.STATE.put(INBOX_FLAG, "1");
-    } catch (e) {
-      /* ignore */
-    }
-    // Сразу отвечаем Telegram 200; доставку пробуем в фоне (тёплый бэкенд — мгновенно,
-    // холодный — добьёт cron через минуту).
+
+    // Сразу отвечаем Telegram 200; доставку делаем в фоне НАПРЯМУЮ (без KV.list,
+    // чтобы не зависеть от eventual consistency списка KV).
+    const fastBudget = intEnv(env, "INBOX_FAST_BUDGET_MS", 25000);
+    const retryWait = intEnv(env, "INBOX_RETRY_WAIT_MS", 8000);
+    const fastDeliver = async () => {
+      try {
+        await deliverItem(env, base, key, item, Date.now() + fastBudget, retryWait);
+      } catch (e) {
+        await markInboxPending(env);
+      }
+    };
     if (ctx && typeof ctx.waitUntil === "function") {
-      const fastBudget = intEnv(env, "INBOX_FAST_BUDGET_MS", 25000);
-      ctx.waitUntil(drainInbox(env, base, fastBudget).catch(() => {}));
+      ctx.waitUntil(fastDeliver());
     } else {
-      await drainInbox(env, base, intEnv(env, "INBOX_FAST_BUDGET_MS", 25000)).catch(() => {});
+      await fastDeliver();
     }
     return jsonResponse({ ok: true });
   },
@@ -302,11 +335,23 @@ export default {
     const base = backendUrl(env);
     if (!base || !env.STATE) return;
 
-    // 1) Входящие апдейты (если есть флаг — значит что-то недоставлено).
+    // 1) Входящие апдейты (только если есть флаг — иначе KV.list не трогаем).
     try {
       const flag = await env.STATE.get(INBOX_FLAG);
       if (flag) {
         await drainInbox(env, base, intEnv(env, "INBOX_CRON_BUDGET_MS", 85000));
+        // Снимаем флаг с запасом: KV.list кешируется, только что записанный
+        // ключ может быть ещё не виден. Пустой список + старый флаг → чистим.
+        const remain = await env.STATE.list({ prefix: INBOX_PREFIX });
+        const age = Date.now() - Number(flag);
+        const holdMs = intEnv(env, "INBOX_FLAG_HOLD_MS", 180000);
+        if (!remain.keys.length && (!Number.isFinite(age) || age > holdMs)) {
+          try {
+            await env.STATE.delete(INBOX_FLAG);
+          } catch (e) {
+            /* ignore */
+          }
+        }
       }
     } catch (e) {
       console.warn("songbot-router: inbox drain error", e);

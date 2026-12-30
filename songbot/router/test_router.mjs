@@ -6,17 +6,21 @@ import worker from "./worker.mjs";
 class FakeKV {
   constructor() {
     this.map = new Map();
+    this.listCalls = 0;
+    this.putCalls = 0;
   }
   async get(k) {
     return this.map.has(k) ? this.map.get(k) : null;
   }
   async put(k, v) {
+    this.putCalls += 1;
     this.map.set(k, v);
   }
   async delete(k) {
     this.map.delete(k);
   }
   async list({ prefix = "" } = {}) {
+    this.listCalls += 1;
     const keys = [...this.map.keys()]
       .filter((k) => k.startsWith(prefix))
       .map((name) => ({ name }));
@@ -84,19 +88,30 @@ function bodyToText(body) {
 // 1. Webhook: мгновенный 200 + апдейт в KV + фоновая доставка через waitUntil.
 {
   const env = makeEnv();
-  const calls = installFetch(() => new Response("{}", { status: 200 }));
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const calls = installFetch(async () => {
+    await gate;
+    return new Response("{}", { status: 200 });
+  });
   const pending = [];
   const ctx = { waitUntil: (p) => pending.push(p) };
   const resp = await worker.fetch(updateRequest(), env, ctx);
   assert.equal(resp.status, 200);
-  assert.equal(calls.length, 0, "ответ Telegram не ждёт доставки");
+  assert.ok(calls.length >= 1, "доставка уже стартовала в фоне");
   const raw = await env.STATE.get("inbox:1");
   assert.ok(raw, "апдейт сохранён в KV");
   const item = JSON.parse(raw);
   assert.equal(item.path, "/webhook/s3cret");
   assert.equal(item.secret, "s3cret");
   assert.equal(JSON.parse(item.body).update_id, 1);
-  assert.equal(await env.STATE.get("inbox_flag"), "1");
+  // Тёплый путь: флаг не ставим, KV.list не вызываем вообще.
+  assert.equal(await env.STATE.get("inbox_flag"), null);
+  assert.equal(env.STATE.listCalls, 0);
+  assert.ok(pending.length >= 1, "доставка идёт в waitUntil, не блокируя ответ");
+  release();
   await Promise.all(pending);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, "https://backend.test/webhook/s3cret");
@@ -104,8 +119,9 @@ function bodyToText(body) {
   assert.equal(calls[0].headers.get("x-telegram-bot-api-secret-token"), "s3cret");
   assert.equal(JSON.parse(bodyToText(calls[0].body)).update_id, 1);
   assert.equal(await env.STATE.get("inbox:1"), null, "после доставки ключ удалён");
-  assert.equal(await env.STATE.get("inbox_flag"), null, "флаг снят");
-  console.log("ok: webhook -> instant 200, KV inbox, background delivery");
+  assert.equal(await env.STATE.get("inbox_flag"), null, "на тёплом пути флаг не нужен");
+  assert.equal(env.STATE.listCalls, 0, "быстрая доставка не зависит от KV.list");
+  console.log("ok: webhook -> instant 200, KV inbox, direct background delivery (no list)");
 }
 
 // 2. Неверный секрет → 401, в KV ничего не пишем.
@@ -141,8 +157,13 @@ function bodyToText(body) {
   await Promise.all(pending);
   assert.ok(failCalls.length >= 2, `retried (${failCalls.length})`);
   assert.ok(await env.STATE.get("inbox:1"), "апдейт сохранён до следующего cron");
-  assert.equal(await env.STATE.get("inbox_flag"), "1");
+  const flag = await env.STATE.get("inbox_flag");
+  assert.ok(flag, "на холодном пути флаг выставлен");
+  assert.ok(Number.isFinite(Number(flag)), "флаг — timestamp для очистки");
+  assert.equal(env.STATE.listCalls, 0, "быстрая попытка не вызывает KV.list");
 
+  // Имитируем, что флаг уже старый (пережил eventual consistency KV list).
+  await env.STATE.put("inbox_flag", String(Date.now() - 200000));
   const okCalls = installFetch(() => new Response("{}", { status: 200 }));
   await worker.scheduled({}, env, {});
   assert.equal(okCalls.length, 1);
@@ -176,7 +197,7 @@ function bodyToText(body) {
   console.log("ok: 4xx response drops update (no infinite retry)");
 }
 
-// 7. /router-status — JSON-статус воркера v4.
+// 7. /router-status — JSON-статус воркера v5.
 {
   installFetch(() => {
     throw new Error("unexpected");
@@ -185,7 +206,7 @@ function bodyToText(body) {
   const data = await resp.json();
   assert.equal(data.ok, true);
   assert.equal(data.service, "songbot-router");
-  assert.equal(data.version, 4);
+  assert.equal(data.version, 5);
   assert.equal(data.backend, "https://backend.test");
   console.log("ok: /router-status");
 }
@@ -284,6 +305,40 @@ function bodyToText(body) {
   assert.match(notices[0].body.text, /просыпаюсь/);
   assert.ok(tgCalls.some((c) => c.url.includes("/sendChatAction")));
   console.log("ok: cold start sends one-time wake notice + typing");
+}
+
+// 13. Регресс: KV.list «врёт» (eventual consistency) — тёплый путь всё равно
+//     доставляет апдейт напрямую и не зависит от списка KV.
+{
+  const env = makeEnv();
+  env.STATE.list = async () => {
+    env.STATE.listCalls += 1;
+    return { keys: [], list_complete: true }; // как будто новый ключ ещё не виден
+  };
+  const calls = installFetch(() => new Response("{}", { status: 200 }));
+  const pending = [];
+  await worker.fetch(updateRequest(), env, { waitUntil: (p) => pending.push(p) });
+  await Promise.all(pending);
+  assert.equal(calls.length, 1, "доставлено напрямую, несмотря на пустой list");
+  assert.equal(env.STATE.listCalls, 0, "list вообще не вызывался на тёплом пути");
+  assert.equal(await env.STATE.get("inbox:1"), null);
+  assert.equal(await env.STATE.get("inbox_flag"), null);
+  console.log("ok: direct delivery ignores stale/empty KV list");
+}
+
+// 14. Cron держит свежий флаг (запас на кеш списка) и снимает старый при пустом inbox.
+{
+  const env = makeEnv();
+  installFetch(() => {
+    throw new Error("unexpected fetch");
+  });
+  await env.STATE.put("inbox_flag", String(Date.now()));
+  await worker.scheduled({}, env, {});
+  assert.ok(await env.STATE.get("inbox_flag"), "свежий флаг не снимается");
+  await env.STATE.put("inbox_flag", String(Date.now() - 200000));
+  await worker.scheduled({}, env, {});
+  assert.equal(await env.STATE.get("inbox_flag"), null, "старый флаг снят при пустом inbox");
+  console.log("ok: cron holds fresh inbox flag and clears old empty one");
 }
 
 console.log("ALL ROUTER TESTS PASSED");
