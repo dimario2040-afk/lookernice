@@ -2567,6 +2567,12 @@ async def on_paid(msg: Message, bot: Bot) -> None:
         )
     except Exception:  # noqa: BLE001 ? ????????? ?? ?????? ?????? ?????? ??????
         log.exception("paid event failed")
+    try:
+        from game import backup as _mog_backup
+
+        _mog_backup.request_snapshot("paid")
+    except Exception:  # noqa: BLE001 ? ????? ?? ?????? ?????? ?????? ??????
+        pass
     if product_key == "reroll" and paid_uid:
         await _do_reroll(msg, paid_uid)
         return
@@ -3474,6 +3480,28 @@ async def cmd_stats(msg: Message) -> None:
         + _growth_block(st["all"]),
         parse_mode="HTML",
     )
+
+
+@dp.message(Command("backup"))
+async def cmd_backup(msg: Message) -> None:
+    """?????? ??????? ?? ? Cloudflare KV (?????????)."""
+    if not await _owner_gate(msg):
+        return
+    from game import backup as mog_backup
+
+    res = await mog_backup.snapshot_now("manual")
+    if res.get("ok"):
+        await msg.answer(
+            f"?? ??????? ?????: <b>{res['size'] / 1024:.1f} ??</b>",
+            parse_mode="HTML",
+        )
+    elif res.get("skipped") == "disabled":
+        await msg.answer("????? ???????? (MOG_BACKUP_ENABLED / CF env ?? ??????).")
+    else:
+        await msg.answer(
+            f"?? ??????? ?? ??????: <code>{_esc(str(res.get('error', 'unknown')))}</code>",
+            parse_mode="HTML",
+        )
 
 
 @dp.message(Command("forget", "забудь"))
@@ -4388,7 +4416,18 @@ async def main() -> None:
     from game import api as mog_api
     from game import db as mog_db
 
+    from game import backup as mog_backup
+
+    try:
+        _restore = await mog_backup.restore_if_needed()
+        log.info("db restore: %s", _restore)
+    except Exception:  # noqa: BLE001 ? ????? ?? ?????? ?????? ??????
+        log.exception("db restore failed")
     await mog_db.init_db()
+    try:
+        mog_backup.start_backup_loop()
+    except Exception:  # noqa: BLE001
+        log.exception("backup loop start failed")
 
     if PUBLIC_BASE_URL:
         # ☁️ Облачный режим (Render и любой хостинг с HTTPS-URL): webhook.
@@ -4422,6 +4461,10 @@ async def main() -> None:
                 pil = True
             except Exception:  # noqa: BLE001
                 pil = False
+            try:
+                bst = mog_backup.status()
+            except Exception:  # noqa: BLE001
+                bst = {}
             return web.json_response(
                 {
                     "ok": True,
@@ -4430,6 +4473,10 @@ async def main() -> None:
                     "boot": int(time.time() - _START_TS),
                     "upd": _UPD_N,
                     "last_upd": int(time.time() - _UPD_LAST) if _UPD_LAST else -1,
+                    "bak_age": bst.get("age", -1),
+                    "bak_size": bst.get("last_size", 0),
+                    "bak_err": (bst.get("last_err") or "")[:120],
+                    "restored": bool((bst.get("restore") or {}).get("restored")),
                 }
             )
 
