@@ -37,7 +37,7 @@ from aiogram.types import (
 )
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler
 
-from . import audio_utils, banter, config, db, llm, pipeline, video_poly
+from . import audio_utils, banter, config, db, llm, mastering, pipeline, video_poly
 from .providers.base import TaskCancelled
 
 log = logging.getLogger("songbot.bot")
@@ -279,6 +279,26 @@ def _looks_like_lyrics(text: str) -> bool:
         return True
     lines = [ln for ln in t.splitlines() if ln.strip()]
     return len(lines) >= 2 and len(t) >= 10
+
+
+def _video_hook(plan: Any) -> str:
+    """Короткая строка для титра на видео: первая строка припева или название."""
+    lyrics = str(getattr(plan, "lyrics", "") or "")
+    section = ""
+    for raw_line in lyrics.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line.lower()
+            continue
+        if any(tag in section for tag in ("chorus", "припев")):
+            text = re.sub(r"\([^)]*\)", "", line)
+            text = re.sub(r"\s+", " ", text).strip(" -—–.,!?:;\"'")
+            if len(text) >= 3:
+                return text[:90]
+    title = str(getattr(plan, "title", "") or "").strip()
+    return re.sub(r"\s+", " ", title)[:90]
 
 
 _SMALLTALK_WORDS = {
@@ -1439,6 +1459,14 @@ async def process_task(bot: Bot, task: dict[str, Any]) -> None:
             return
 
         provider = result.provider
+        # Мастеринг на CPU Space (не на Render): громкость −14 LUFS, EQ/компрессор/
+        # лимитер, MP3 256k. Если Space недоступен — просто оставляем исходный звук.
+        if ext == "mp3" and provider != "local-synth":
+            mastered = await mastering.master_audio(
+                audio, bitrate=config.SONGBOT_MP3_BITRATE
+            )
+            if mastered:
+                audio = mastered
         provider_label = PROVIDER_LABEL.get(provider, provider)
         thumb: bytes | None = None
         if result.thumbnail:
@@ -1507,6 +1535,7 @@ async def process_task(bot: Bot, task: dict[str, Any]) -> None:
                     style=f"{plan.style_key} {plan.style}",
                     seed=task_id,
                     watermark=f"@{_bot_username()}",
+                    hook=_video_hook(plan),
                 )
                 await bot.send_video(
                     chat_id,

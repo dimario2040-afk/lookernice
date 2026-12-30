@@ -623,6 +623,7 @@ class WorkerFlowTests(unittest.IsolatedAsyncioTestCase):
         async def fake_video(audio_bytes: bytes, **kwargs):  # noqa: ANN003
             self.assertGreater(len(audio_bytes), 1000)
             self.assertIn("style", kwargs)
+            self.assertIn("hook", kwargs)
             return b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16
 
         with self._patch("songbot.llm.generate_plan", side_effect=fake_plan), self._patch(
@@ -716,6 +717,16 @@ class BotDiagTests(unittest.TestCase):
             "",
         ):
             self.assertFalse(songbot_bot._looks_like_smalltalk(t), t)
+
+    def test_video_hook_from_chorus_or_title(self) -> None:
+        from songbot import bot as songbot_bot
+
+        plan = llm.fallback_plan("кот", "fun", "pop", "male")
+        plan.lyrics = "[Verse 1]\nСтрока куплета\n[Chorus]\nДумсдэй уже близко (эй!)\nЕщё строка\n[Outro]\nКонец"
+        self.assertEqual(songbot_bot._video_hook(plan), "Думсдэй уже близко")
+        plan.lyrics = "[Verse 1]\nТолько куплет"
+        plan.title = "Мой заголовок"
+        self.assertEqual(songbot_bot._video_hook(plan), "Мой заголовок")
 
     def test_draft_parse_and_card(self) -> None:
         from songbot import bot as songbot_bot

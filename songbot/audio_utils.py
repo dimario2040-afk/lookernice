@@ -22,7 +22,7 @@ def pcm16_to_wav(pcm: bytes, sr: int, channels: int = 2) -> bytes:
     return buf.getvalue()
 
 
-def pcm16_to_mp3(pcm: bytes, sr: int, channels: int = 2, bitrate: int = 128) -> bytes | None:
+def pcm16_to_mp3(pcm: bytes, sr: int, channels: int = 2, bitrate: int = 256) -> bytes | None:
     """Кодирует int16 PCM в MP3 через lameenc. None, если библиотека недоступна."""
     try:
         import lameenc  # type: ignore
@@ -42,7 +42,7 @@ def pcm16_to_mp3(pcm: bytes, sr: int, channels: int = 2, bitrate: int = 128) -> 
         return None
 
 
-def wav_to_mp3(wav_bytes: bytes, bitrate: int = 128) -> bytes | None:
+def wav_to_mp3(wav_bytes: bytes, bitrate: int = 256) -> bytes | None:
     try:
         with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
             pcm = wf.readframes(wf.getnframes())
@@ -78,7 +78,7 @@ def _ffmpeg_convert(data: bytes, out_args: list[str]) -> bytes | None:
         return None
 
 
-def normalize_audio(data: bytes, bitrate: int = 128) -> tuple[str, bytes]:
+def normalize_audio(data: bytes, bitrate: int = 256) -> tuple[str, bytes]:
     """Возвращает (расширение, байты), пригодные для отправки в Telegram."""
     if not data:
         return "bin", data

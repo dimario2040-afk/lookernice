@@ -43,13 +43,21 @@ local-synth: задача откладывается (`pending` + `not_before`),
 возвращает задачу на `/internal/resume`. Продолжаем, пока не получим вокал
 или не выйдет `SONGBOT_VOCAL_MAX_WAIT_HOURS` (36 ч) — тогда отдаём демо.
 
+**Мастеринг.** После генерации (кроме `local-synth`) MP3 прогоняется на CPU
+нашего HF Space (`/master_audio`, без ZeroGPU): highpass → компрессор →
+`loudnorm` −14 LUFS → лимитер, затем MP3 **256 kbps / 44.1 kHz stereo**.
+Тяжёлый ffmpeg не грузит Render (вебхуки и кнопки остаются отзывчивыми);
+если Space недоступен/таймаут — бот просто отправляет исходный звук.
+Отключается `SONGBOT_MASTERING=0`.
+
 **Полигональное видео.** После каждого трека бот рисует низкополигональное
 MP4 под музыку (энергия аудио → пульс фона и вращающегося 3D-икосаэдра) и
 присылает видео отдельным сообщением. Рендер идёт на CPU нашего HF Space
 (`/render_video`) — GPU-квоту ZeroGPU не тратит; отключается
-`SONGBOT_POLY_VIDEO=0`. Видео вертикальное 9:16 (480×854) с вжжённым водяным
-знаком `@username` бота — готово для Shorts/Reels/Stories
-(`SONGBOT_POLY_VIDEO_VERTICAL=0` — квадрат 480×480).
+`SONGBOT_POLY_VIDEO=0`. Видео **720×1280 (20 fps)** с титром-хуком (первая
+строка припева, шрифт DejaVuSans-Bold с кириллицей), водяным знаком
+`@username` бота и аудио AAC 192k — готово для Shorts/Reels/Stories
+(`SONGBOT_POLY_VIDEO_VERTICAL=0` — квадрат 720×720).
 
 **Свои стихи.** В мастере «🎵 Создать песню» многострочное сообщение (или текст
 с тегами `[Куплет]/[Припев]/[Verse]`) считается готовыми стихами: LLM оформляет
@@ -275,6 +283,7 @@ gradio-приложения ACE-Step 1.5 (XL 4B turbo) на Hugging Face.
 | `ACESTEP_HF_SPACES` | `MoleHistory/ace-step-jam-ru#jam,ACE-Music/Ace-Step-v1.5,Kansasfan/ace-step-music-studio` | список Space'ов через запятую, пробуются по очереди (`#jam` = протокол /generate) |
 | `ACESTEP_HF_TOKEN` | — | HF-токен для ZeroGPU-квоты (пусто = `HF_TOKEN`, иначе анонимно ~2 мин GPU/день) |
 | `ACESTEP_HF_MODEL` | `acestep-v15-xl-turbo` | DiT-модель в Space (XL 4B turbo) |
+| `ACESTEP_STEPS` | `12` | шагов инференса ACE-Step (8 = быстрее, 12–16 = детальнее) |
 | `ACESTEP_HF_TIMEOUT` | `900` | таймаут генерации на Space (сек, с учётом очереди) |
 | `ACESTEP_HF_COOLDOWN` / `ACESTEP_HF_QUOTA_COOLDOWN` | `1800` / `3600` | cooldown Space после ошибки / всей квоты ZeroGPU (сек) |
 | `SONGBOT_VOCAL_WAIT` | `1` | `1` = ждать вокал (повторять попытки позже), а не сразу отдавать демо |
@@ -284,12 +293,13 @@ gradio-приложения ACE-Step 1.5 (XL 4B turbo) на Hugging Face.
 | `SONGBOT_POLY_VIDEO` | `1` | `1` = после MP3 рисовать полигональное MP4 под трек (рендер на HF Space, CPU) |
 | `SONGBOT_POLY_VIDEO_SPACE` | — | Space для видео (по умолчанию первый `#jam`-Space из `ACESTEP_HF_SPACES`) |
 | `SONGBOT_POLY_VIDEO_MAX_SECONDS` / `SONGBOT_POLY_VIDEO_TIMEOUT` | `90` / `300` | макс. длина видео (сек) и таймаут рендера |
-| `SONGBOT_POLY_VIDEO_VERTICAL` | `1` | `1` = вертикальное 9:16 (480×854, Shorts/Stories), `0` = квадрат 480×480 |
+| `SONGBOT_POLY_VIDEO_VERTICAL` | `1` | `1` = вертикальное 9:16 (720×1280, Shorts/Stories), `0` = квадрат 720×720 |
+| `SONGBOT_MASTERING` / `SONGBOT_MASTER_TIMEOUT` | `1` / `120` | мастеринг на CPU Space (`/master_audio`, −14 LUFS, 256k MP3) и его таймаут |
 | `HF_TOKEN` | — | бесплатный токен Hugging Face для MusicGen |
 | `HF_MUSIC_MODELS` / `HF_TIMEOUT` | `facebook/musicgen-small,facebook/musicgen-medium` / `150` | HF MusicGen |
 | `GROQ_API_KEY`, `GEMINI_API_KEY`, `MODEL_API_KEY`, `AIHUBMIX_API_KEY`, `DASHSCOPE_API_KEY`, `OPENROUTER_API_KEY` | — | ключи LLM (общие с MOG) |
 | `SONGBOT_LLM_TIMEOUT` / `SONGBOT_LLM_DEADLINE` | `15` / `45` | таймауты LLM |
-| `SONGBOT_SR` / `SONGBOT_MP3_BITRATE` | `32000` / `128` | локальный синтез |
+| `SONGBOT_SR` / `SONGBOT_MP3_BITRATE` | `32000` / `256` | локальный синтез и битрейт MP3 |
 
 ## Suno cookie и капча
 
@@ -355,6 +365,8 @@ songbot/
   llm.py             LLM-водопад текста + шаблонный автор + модерация
   pipeline.py        водопад: ACE-Step → ACE-HF (ZeroGPU) → Suno → HF → локальный синтез
   audio_utils.py     MP3/WAV нормализация, обложка
+  mastering.py       мастеринг на CPU HF Space (/master_audio): −14 LUFS, 256k MP3
+  video_poly.py      клиент полигонального видео (/render_video: 720×1280 + хук)
   providers/
     ace.py           свой ACE-Step REST API (Modal/локальный)
     ace_hf.py        ACE-Step на ZeroGPU Space'ах HF (gradio_client)
@@ -367,8 +379,8 @@ songbot/
   fly.toml           Fly.io: 1 машина 512MB + том /data (опционально, с картой)
   render.yaml        пример Render-сервиса (standby)
   router/
-    worker.mjs       Cloudflare Worker v3: прокси + ретраи + /defer + cron-пробуждение
-    wrangler.toml    конфиг воркера (BACKEND_URL, KV STATE, cron */5)
+    worker.mjs       Cloudflare Worker v5: KV-очередь + прямая доставка + /defer + cron
+    wrangler.toml    конфиг воркера (BACKEND_URL, KV STATE, cron * * * * *)
     test_router.mjs  оффлайн-тесты роутера (node)
     README.md        деплой воркера и подключение webhook
   scripts/

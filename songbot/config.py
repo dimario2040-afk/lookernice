@@ -120,7 +120,7 @@ ACESTEP_TIMEOUT = _float("ACESTEP_TIMEOUT", 1200.0)
 ACESTEP_POLL_SECONDS = _float("ACESTEP_POLL_SECONDS", 5.0)
 ACESTEP_BATCH_SIZE = max(1, _int("ACESTEP_BATCH_SIZE", 1))
 ACESTEP_THINKING = _env("ACESTEP_THINKING", "0").lower() in ("1", "true", "yes", "on")
-ACESTEP_STEPS = max(1, _int("ACESTEP_STEPS", 8))
+ACESTEP_STEPS = max(1, _int("ACESTEP_STEPS", 12))
 ACESTEP_COOLDOWN = max(5, _int("ACESTEP_COOLDOWN", 120))
 
 # --- ACE-Step 1.5 через ZeroGPU Space'ы Hugging Face (бесплатно, без карты) ---
@@ -175,6 +175,12 @@ POLY_VIDEO_TIMEOUT = _float("SONGBOT_POLY_VIDEO_TIMEOUT", 300.0)
 # 1 = вертикальное 9:16 (Shorts/Reels/Stories), 0 = квадрат 1:1
 POLY_VIDEO_VERTICAL = _env("SONGBOT_POLY_VIDEO_VERTICAL", "1").lower() in ("1", "true", "yes", "on")
 
+# --- Мастеринг на CPU HF Space (без ZeroGPU, Render не грузим) ---------------
+# /master_audio: highpass + компрессор + loudnorm -14 LUFS + лимитер → MP3 256k.
+# Тяжёлый ffmpeg крутится на Space в фоновом потоке, вебхуки/кнопки бота не ждут.
+MASTERING_ENABLED = _env("SONGBOT_MASTERING", "1").lower() in ("1", "true", "yes", "on")
+MASTER_TIMEOUT = _float("SONGBOT_MASTER_TIMEOUT", 120.0)
+
 # --- LLM для текста песни ---------------------------------------------------
 # Порядок: Groq → Gemini → z.ai → OpenRouter → AIHubMix → DashScope.
 # Ключи те же, что у основного бота (см. корневой .env.example).
@@ -183,7 +189,7 @@ SONGBOT_LLM_DEADLINE = _float("SONGBOT_LLM_DEADLINE", 45.0)
 
 # --- Локальный синтез -------------------------------------------------------
 SONGBOT_SR = _int("SONGBOT_SR", 32000)
-SONGBOT_MP3_BITRATE = _int("SONGBOT_MP3_BITRATE", 128)
+SONGBOT_MP3_BITRATE = _int("SONGBOT_MP3_BITRATE", 256)
 
 # --- Прочее -----------------------------------------------------------------
 APP_VERSION = "0.1.0"

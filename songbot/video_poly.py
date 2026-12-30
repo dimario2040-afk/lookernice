@@ -50,6 +50,7 @@ def _render_sync(
     max_seconds: float,
     vertical: bool,
     watermark: str,
+    hook: str = "",
 ) -> bytes:
     if _GradioClient is None:
         raise RuntimeError("video: gradio_client не установлен")
@@ -64,6 +65,7 @@ def _render_sync(
         max_seconds=float(max_seconds),
         vertical=bool(vertical),
         watermark=str(watermark or ""),
+        hook=str(hook or ""),
         api_name="/render_video",
     )
     return _extract_mp4(result)
@@ -78,6 +80,7 @@ async def make_poly_video(
     timeout: float | None = None,
     vertical: bool | None = None,
     watermark: str = "",
+    hook: str = "",
 ) -> bytes:
     """Отрисовать низкополигональный MP4 под трек (mp3 bytes → mp4 bytes)."""
     if not audio_bytes:
@@ -111,6 +114,7 @@ async def make_poly_video(
             max_seconds,
             vertical,
             watermark,
+            str(hook or "")[:90],
         ),
         timeout=timeout,
     )
