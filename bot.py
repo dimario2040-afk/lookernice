@@ -2586,6 +2586,16 @@ async def on_pre_checkout(q: PreCheckoutQuery, bot: Bot) -> None:
     await bot.answer_pre_checkout_query(q.id, ok=ok, error_message=err)
 
 
+async def _paid_backup_ping() -> None:
+    """Снапшот в KV уже ПОСЛЕ записи товара (ролл/студия/кредиты) — не теряем хвост оплаты."""
+    try:
+        from game import backup as _mog_backup
+
+        _mog_backup.request_snapshot("paid")
+    except Exception:  # noqa: BLE001 — бэкап не должен ломать выдачу товара
+        log.exception("paid backup ping failed")
+
+
 @dp.message(F.successful_payment)
 async def on_paid(msg: Message, bot: Bot) -> None:
     from game import payments
@@ -2610,20 +2620,17 @@ async def on_paid(msg: Message, bot: Bot) -> None:
         )
     except Exception:  # noqa: BLE001 — аналитика не должна ломать выдачу товара
         log.exception("paid event failed")
-    try:
-        from game import backup as _mog_backup
-
-        _mog_backup.request_snapshot("paid")
-    except Exception:  # noqa: BLE001 — бэкап не должен ломать выдачу товара
-        pass
     if product_key == "reroll" and paid_uid:
         await _do_reroll(msg, paid_uid)
+        await _paid_backup_ping()
         return
     if product_key == "studio" and paid_uid:
         await _do_studio(msg, paid_uid)
+        await _paid_backup_ping()
         return
     if product and product.get("gift_token"):
         await _send_gift(msg, product)
+        await _paid_backup_ping()
         return
     if product:
         await msg.answer(
@@ -2637,6 +2644,7 @@ async def on_paid(msg: Message, bot: Bot) -> None:
             f"<code>{sp.invoice_payload}</code>",
             parse_mode="HTML",
         )
+    await _paid_backup_ping()
 
 
 # Добивки после оценки: ровно два предложения, потом дисклеймер.

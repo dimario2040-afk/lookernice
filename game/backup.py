@@ -321,10 +321,12 @@ async def _snapshot_loop() -> None:
             pass
         if _trigger is not None:
             _trigger.clear()
-        last = float(_state.get("last_ok") or 0.0)
-        gap = _min_gap() - (time.time() - last) if last else 0
-        if gap > 0:
-            await asyncio.sleep(gap)
+        # Событийный снапшот (оплата) уходит сразу, интервал — с учётом min_gap.
+        if reason != "event":
+            last = float(_state.get("last_ok") or 0.0)
+            gap = _min_gap() - (time.time() - last) if last else 0
+            if gap > 0:
+                await asyncio.sleep(gap)
         await snapshot_now(reason)
 
 
