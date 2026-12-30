@@ -163,6 +163,8 @@ def test_forget_user_cleans_events_and_referrals(fresh_db):
         gone = await db.forget_user(300)
         assert gone["events"] >= 1
         assert gone["referrals"] >= 1
+        assert gone["users"] >= 1
+        assert await db.user_exists(300) is False
         assert await db.award_referral_on_roll(300) == (None, False)
 
     _run(scenario())

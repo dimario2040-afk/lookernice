@@ -789,7 +789,7 @@ def analyze_simple(
 # Контекст для кнопок: user_id -> (photo_bytes, metrics_text, metrics_dict).
 # TTL + лимит по БАЙТАМ, а не по числу: 200 снимков по 5 МБ = гигабайт RAM, а
 # в политике обещано, что фото уходит из памяти.
-_PENDING_TTL = 30 * 60
+_PENDING_TTL = 15 * 60
 _PENDING_BYTES_MAX = 64 * 1024 * 1024
 _pending_full: dict[int, tuple[bytes, str, dict]] = {}
 _pending_full_ts: dict[int, float] = {}
@@ -897,20 +897,14 @@ async def cmd_start(msg: Message, bot: Bot) -> None:
         "💀 <b>MOG — узнай свой балл.</b>\n\n"
         "📸 Кинь фото (скрепка → «Фото» или файлом): верну карточку "
         "с <b>МОГ-баллом</b>, тиром и жёстким вердиктом.\n"
-        "🔒 Фото не храню — только балл и хэш.\n\n"
+        "🔒 Фото не записываю на диск и не храню в базе — только балл и хэш.\n"
+        "✅ Перед первым фото попрошу подтвердить 18+ и согласие.\n\n"
         "⚔️ <code>/mog @друг</code> — публичный батл в чате.\n"
         "🎰 3 бесплатных ролла в день.\n\n"
         "🔞 18+ · балл выдуманный, это не оценка внешности. "
         "Правила — /legal, стереть — /forget."
         + ref_note
     )
-    # 🔞 Согласие подразумевается по факту использования: кнопки нет, отметка
-    # пишется молча (нужна как след, а не шлагбаум).
-    try:
-        await _ensure_consent(msg, bot)
-    except Exception:  # noqa: BLE001 — отметка не должна ломать приветствие
-        log.exception("implied consent failed")
-
     bot_name = await _bot_username(bot) or "lookernice_bot"
     rows = []
     try:
@@ -1948,7 +1942,11 @@ async def _tt_open(msg: Message, bot: Bot, *, force_new: bool = False) -> None:
         return
     st = _tt_get(uid)
     if not st or force_new:
-        await _ensure_consent(msg, bot)
+        if not await _has_consent(uid):
+            await _send_consent_prompt(
+                msg, bot, None, hint="После согласия напиши /tournament ещё раз."
+            )
+            return
         st = {
             "stage": "collect",
             "photos": [],
@@ -3709,47 +3707,95 @@ async def _has_consent(user_id: int) -> bool:
 
 
 async def _ensure_consent(msg: Message, bot: Bot, intro: str = "") -> bool:
-    """Согласие (152-ФЗ) подразумевается: пользуется ботом — значит принял.
+    """Оставлено для совместимости: согласие теперь только явной кнопкой."""
+    return await _has_consent(msg.from_user.id)
 
-    Шлагбаума нет: ни кнопки, ни отдельного сообщения. Молча пишем отметку с
-    версией политики (след для аудита) и всегда возвращаем True. Текст политики
-    живёт на /legal, отзыв — /forget.
-    """
-    from game import db as mog_db
+
+_CONSENT_TTL = 10 * 60
+_CONSENT_ENTRIES_MAX = 50
+_CONSENT_BYTES_MAX = 64 * 1024 * 1024
+# token -> (ts, raw_bytes, chat_id, user_id) — фото ждёт нажатия «согласен» (в памяти ≤10 мин).
+_consent_pending: dict[str, tuple[float, bytes, int, int]] = {}
+
+
+async def _send_consent_prompt(
+    msg: Message, bot: Bot, raw: bytes | None = None, hint: str = ""
+) -> None:
+    """Явное согласие 18+ и на обработку фото (152-ФЗ) перед первым замером."""
+    import secrets
+
     from game import legal as mog_legal
 
-    if await _has_consent(msg.from_user.id):
-        return True
-    try:
-        await mog_db.record_consent(msg.from_user.id, mog_legal.POLICY_VERSION)
-    except Exception:  # noqa: BLE001 — след не должен блокировать обработку
-        log.exception("implied consent not stored")
-    return True
+    token = ""
+    if raw is not None:
+        now = time.time()
+        for t in [t for t, v in _consent_pending.items() if now - v[0] > _CONSENT_TTL]:
+            _consent_pending.pop(t, None)
+        while len(_consent_pending) >= _CONSENT_ENTRIES_MAX:
+            _consent_pending.pop(
+                min(_consent_pending, key=lambda t: _consent_pending[t][0]), None
+            )
+        token = secrets.token_hex(6)
+        _consent_pending[token] = (now, raw, msg.chat.id, msg.from_user.id)
+        while (
+            sum(len(v[1]) for v in _consent_pending.values()) > _CONSENT_BYTES_MAX
+            and len(_consent_pending) > 1
+        ):
+            oldest = min(_consent_pending, key=lambda t: _consent_pending[t][0])
+            if oldest == token:
+                break
+            _consent_pending.pop(oldest, None)
+    text = "🔞 <b>Перед первым замером — подтверди согласие.</b>\n\n" + mog_legal.consent_short()
+    if hint:
+        text += "\n\n" + hint
+    elif raw is not None:
+        text += "\n\n👇 Нажми кнопку — сразу пришлю карточку."
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Мне 18+, я согласен",
+                    callback_data=f"consent:{mog_legal.POLICY_VERSION}:{token}",
+                )
+            ]
+        ]
+    )
+    await msg.answer(text, parse_mode="HTML", reply_markup=kb)
 
 
 @dp.callback_query(F.data.startswith("consent:"))
 async def on_consent(cb: CallbackQuery, bot: Bot) -> None:
-    """Один тап по «ок» → фиксируем и сразу продолжаем. Без служебных сообщений."""
+    """Явное согласие: фиксируем версию и сразу продолжаем отложенное фото."""
     from game import db as mog_db
+    from game import legal as mog_legal
 
-    version = (cb.data or "").split(":", 1)[-1]
+    parts = (cb.data or "").split(":")
+    version = parts[1] if len(parts) > 1 and parts[1] else mog_legal.POLICY_VERSION
+    token = parts[2] if len(parts) > 2 else ""
+    entry = _consent_pending.get(token) if token else None
+    if entry is not None:
+        ts, raw, chat_id, user_id = entry
+        if cb.from_user.id != user_id:
+            await cb.answer("Это согласие для другого пользователя.", show_alert=True)
+            return
+        if time.time() - ts > _CONSENT_TTL:
+            _consent_pending.pop(token, None)
+            entry = None
+            await cb.answer("Фото уже устарело — пришли его ещё раз.", show_alert=True)
+            return
+        _consent_pending.pop(token, None)
     await mog_db.record_consent(cb.from_user.id, version)
-    await cb.answer("✅ Погнали")
-    # Убираем строку согласия из клавиатуры, остальные кнопки не трогаем.
+    await cb.answer("✅ Согласие принято")
     try:
-        kb = getattr(cb.message, "reply_markup", None)
-        rows = [
-            r
-            for r in (kb.inline_keyboard if kb else [])
-            if not any((btn.callback_data or "").startswith("consent:") for btn in r)
-        ]
-        await cb.message.edit_reply_markup(
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
-        )
+        await cb.message.edit_reply_markup(reply_markup=None)
     except Exception:  # noqa: BLE001 — сообщение старое/без клавиатуры
         pass
-    # Кнопка могла остаться в старом сообщении — просто фиксируем и убираем.
-    # Новые сообщения её не показывают: согласие считается по факту использования.
+    if entry is not None:
+        _, raw, _chat_id, _user_id = entry
+        try:
+            await _safe_process(cb.message, bot, raw, user=cb.from_user)
+        except Exception:  # noqa: BLE001 — разбор не должен молчать
+            log.exception("consent continuation failed")
 
 
 # ---------------------------------------------------------------- «есть ли лицо»
@@ -4095,9 +4141,10 @@ async def on_photo(msg: Message, bot: Bot) -> None:
         await msg.answer("Не смог скачать фото. Отправь ещё раз 📸")
         return
 
-    # 🔞 Согласие подразумевается: шлагбаума нет, обработку не блокируем.
-    # Отметку пишем молча — она нужна как след, отзыв живёт в /forget.
-    await _ensure_consent(msg, bot)
+    # 🔞 Явное согласие перед первым фото: без нажатия кнопки фото не уходит в VLM.
+    if not await _has_consent(msg.from_user.id):
+        await _send_consent_prompt(msg, bot, raw)
+        return
 
     await _on_image(msg, bot, raw, addressed=addressed)
 
@@ -4152,7 +4199,9 @@ async def on_document(msg: Message, bot: Bot) -> None:
         log.exception("document download failed")
         await msg.answer("Не смог скачать файл. Отправь ещё раз 📸")
         return
-    await _ensure_consent(msg, bot)
+    if not await _has_consent(msg.from_user.id):
+        await _send_consent_prompt(msg, bot, raw)
+        return
     await _on_image(msg, bot, raw, addressed=True)
 
 

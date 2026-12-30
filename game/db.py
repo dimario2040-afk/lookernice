@@ -752,30 +752,52 @@ async def start_counts(limit: int = 30) -> list[dict]:
 
 
 async def forget_user(user_id: int) -> dict[str, int]:
-    """«Забудь меня»: стирает баллы, историю, согласие и стрик.
+    """«Забудь меня»: удаляет профиль, согласие, роллы, события и связанные записи.
 
-    Фото и так не хранятся — удалять нечего, кроме производных записей.
+    Фото на диске и в БД не хранятся (только хеши/ID), поэтому стираем всё, что
+    может связать данные с человеком: users, consents, rolls, events, платежи,
+    рефералы, подарки, бои/дуэли, хеши фото в личке.
     """
     assert _db is not None
     out: dict[str, int] = {}
-    for table in ("rolls", "streaks", "consents", "credits", "starts"):
+
+    async def _del(name: str, sql: str, params: tuple) -> None:
         try:
-            cur = await _db.execute(f"DELETE FROM {table} WHERE user_id=?", (user_id,))
-            out[table] = max(0, cur.rowcount)
+            cur = await _db.execute(sql, params)
+            out[name] = max(0, cur.rowcount)
         except Exception:  # noqa: BLE001 — таблицы может не быть в старой базе
-            out[table] = 0
-    try:
-        cur = await _db.execute("DELETE FROM events WHERE user_id=?", (user_id,))
-        out["events"] = max(0, cur.rowcount)
-    except Exception:  # noqa: BLE001 — таблицы может не быть в старой базе
-        out["events"] = 0
-    try:
-        cur = await _db.execute(
-            "DELETE FROM referrals WHERE invitee_id=? OR inviter_id=?", (user_id, user_id)
-        )
-        out["referrals"] = max(0, cur.rowcount)
-    except Exception:  # noqa: BLE001 — таблицы может не быть в старой базе
-        out["referrals"] = 0
+            out[name] = 0
+
+    await _del("rolls", "DELETE FROM rolls WHERE user_id=?", (user_id,))
+    await _del("streaks", "DELETE FROM streaks WHERE user_id=?", (user_id,))
+    await _del("consents", "DELETE FROM consents WHERE user_id=?", (user_id,))
+    await _del("credits", "DELETE FROM credits WHERE user_id=?", (user_id,))
+    await _del("starts", "DELETE FROM starts WHERE user_id=?", (user_id,))
+    await _del("events", "DELETE FROM events WHERE user_id=?", (user_id,))
+    await _del("referrals",
+               "DELETE FROM referrals WHERE invitee_id=? OR inviter_id=?",
+               (user_id, user_id))
+    await _del("artifact_free", "DELETE FROM artifact_free WHERE user_id=?", (user_id,))
+    await _del("seen_photos", "DELETE FROM seen_photos WHERE chat_id=?", (user_id,))
+    await _del("arena_players", "DELETE FROM arena_players WHERE user_id=?", (user_id,))
+    await _del("arenas", "DELETE FROM arenas WHERE host_id=?", (user_id,))
+    await _del("battle_artifacts",
+               "DELETE FROM battle_artifacts WHERE user_id=? OR battle_id IN"
+               " (SELECT id FROM battles WHERE challenger_id=? OR opponent_id=?)",
+               (user_id, user_id, user_id))
+    await _del("battles",
+               "DELETE FROM battles WHERE challenger_id=? OR opponent_id=?",
+               (user_id, user_id))
+    await _del("duel_links",
+               "DELETE FROM duel_links WHERE challenger_id=? OR opponent_id=?",
+               (user_id, user_id))
+    await _del("gift_tokens",
+               "DELETE FROM gift_tokens WHERE created_by=? OR claimed_by=?",
+               (user_id, user_id))
+    await _del("payments_seen",
+               "DELETE FROM payments_seen WHERE payload LIKE ?",
+               (f"%:{user_id}:%",))
+    await _del("users", "DELETE FROM users WHERE id=?", (user_id,))
     await _db.commit()
     return out
 
