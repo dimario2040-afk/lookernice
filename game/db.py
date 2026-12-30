@@ -173,6 +173,27 @@ CREATE TABLE IF NOT EXISTS starts (
     created_at TEXT    NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_starts_src ON starts(src);
+
+-- ?? ????????: ??? ???? ??????. ??????? ????????????? ? ????? ??????? ????? ?????.
+CREATE TABLE IF NOT EXISTS referrals (
+    invitee_id  INTEGER PRIMARY KEY,
+    inviter_id  INTEGER NOT NULL,
+    src         TEXT    NOT NULL DEFAULT '',
+    created_at  TEXT    NOT NULL DEFAULT '',
+    credited_at TEXT    NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_referrals_inviter ON referrals(inviter_id, credited_at);
+
+-- ?? ??????? ??????? (?????, ????, ??????, ???????, ??????) ? ??? /stats.
+CREATE TABLE IF NOT EXISTS events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL DEFAULT 0,
+    name       TEXT    NOT NULL,
+    meta       TEXT    NOT NULL DEFAULT '',
+    created_at TEXT    NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_events_name ON events(name, created_at);
+CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_id);
 """
 
 
@@ -259,6 +280,12 @@ async def get_or_create_user(
     return dict(await cur.fetchone())
 
 
+async def has_roll(user_id: int) -> bool:
+    """???? ?? ? ????? ???? ?? ???? ???? (?????????? ??? ????????)."""
+    user = await get_or_create_user(user_id)
+    return (int(user.get("rolls_left") or 0) + int(user.get("bonus_rolls") or 0)) > 0
+
+
 async def spend_roll(user_id: int) -> bool:
     """Списывает один ролл. Сначала бесплатные, потом купленные. False — если нет."""
     assert _db is not None
@@ -312,6 +339,198 @@ async def grant_invite_roll(user_id: int) -> bool:
     )
     await _db.commit()
     return True
+
+
+async def user_exists(user_id: int) -> bool:
+    """???? ?? ??? ?????? ????? ? ?? (?????, ????? ?? ????????? ??????? ?????????)."""
+    assert _db is not None
+    cur = await _db.execute("SELECT 1 FROM users WHERE id=?", (int(user_id),))
+    return await cur.fetchone() is not None
+
+
+async def register_referral(
+    invitee_id: int,
+    inviter_id: int,
+    first_name: str = "",
+    username: str = "",
+    src: str = "",
+) -> str:
+    """???????????? ??????? ??? ?????? /start ?????????????.
+
+    ??????????:
+      "ok"         ? ??????? ???????, ????????????? ???????? +1 ????;
+      "existing"   ? ???? ??? ??? ? ???? (??????? ?? ???????????);
+      "bad"        ? ???????????? ???? id;
+      "no_inviter" ? ????????????? ??? ? ??;
+      "duplicate"  ? ???? ???? ??? ???????? ? ????-??.
+    """
+    assert _db is not None
+    invitee_id, inviter_id = int(invitee_id), int(inviter_id)
+    if invitee_id <= 0 or inviter_id <= 0 or invitee_id == inviter_id:
+        return "bad"
+    cur = await _db.execute("SELECT 1 FROM users WHERE id=?", (invitee_id,))
+    if await cur.fetchone() is not None:
+        return "existing"
+    cur = await _db.execute("SELECT 1 FROM users WHERE id=?", (inviter_id,))
+    if await cur.fetchone() is None:
+        return "no_inviter"
+    today = _today()
+    await _db.execute(
+        "INSERT OR IGNORE INTO users (id, first_name, username, rolls_left, rolls_day,"
+        " rolls_total, crits, invites_today, invites_day, best_score, created_at)"
+        " VALUES (?,?,?,?,?,0,0,0,?,0,?)",
+        (
+            invitee_id,
+            first_name or "",
+            username or "",
+            config.FREE_ROLLS_PER_DAY,
+            today,
+            today,
+            _now(),
+        ),
+    )
+    cur = await _db.execute(
+        "INSERT OR IGNORE INTO referrals (invitee_id, inviter_id, src, created_at, credited_at)"
+        " VALUES (?,?,?,?,'')",
+        (invitee_id, inviter_id, (src or "")[:32], _now()),
+    )
+    if cur.rowcount <= 0:
+        await _db.commit()
+        return "duplicate"
+    # ????????????? ? ???????? ???? ????? (????? ??????? ??????????).
+    await _db.execute(
+        "UPDATE users SET bonus_rolls=bonus_rolls+1 WHERE id=?", (invitee_id,)
+    )
+    await _db.commit()
+    return "ok"
+
+
+async def award_referral_on_roll(invitee_id: int) -> tuple[int | None, bool]:
+    """?????? ???? ????????????? ? +1 ???? ????????????? (? ???????? ???????? ????).
+
+    ?????????? (inviter_id | None, granted). ???? ??????? ??? ?????????????
+    ???????? ? ?????? ???????? ???????????? ? ??????????? ?? ????????? ?????.
+    """
+    assert _db is not None
+    cur = await _db.execute(
+        "SELECT inviter_id FROM referrals WHERE invitee_id=? AND credited_at=''",
+        (int(invitee_id),),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        return None, False
+    inviter_id = int(row["inviter_id"])
+    granted = await grant_invite_roll(inviter_id)
+    if granted:
+        await _db.execute(
+            "UPDATE referrals SET credited_at=? WHERE invitee_id=? AND credited_at=''",
+            (_now(), int(invitee_id)),
+        )
+        await _db.commit()
+    return inviter_id, granted
+
+
+async def log_event(user_id: int, name: str, meta: str = "") -> None:
+    """????? ??????? ???????. ?????? ????????? ?? ?????? ?????? ???????? ????."""
+    assert _db is not None
+    await _db.execute(
+        "INSERT INTO events (user_id, name, meta, created_at) VALUES (?,?,?,?)",
+        (int(user_id or 0), str(name)[:64], str(meta or "")[:500], _now()),
+    )
+    await _db.commit()
+
+
+_EVENT_NAMES = (
+    "start",
+    "ref_start",
+    "ref_award",
+    "ref_award_capped",
+    "roll",
+    "story_card",
+    "paywall_view",
+    "invoice_sent",
+    "paid",
+)
+
+
+async def _event_counts(since: str | None = None) -> dict[str, int]:
+    assert _db is not None
+    out: dict[str, int] = {n: 0 for n in _EVENT_NAMES}
+    for n in _EVENT_NAMES:
+        if since:
+            cur = await _db.execute(
+                "SELECT COUNT(*) AS c FROM events WHERE name=? AND created_at>=?",
+                (n, since),
+            )
+        else:
+            cur = await _db.execute(
+                "SELECT COUNT(*) AS c FROM events WHERE name=?", (n,)
+            )
+        row = await cur.fetchone()
+        out[n] = int(row["c"]) if row else 0
+    return out
+
+
+async def growth_stats() -> dict:
+    """?????? ??????? ?? ??????? (UTC) ? ?? ??? ????? ? ??? /stats."""
+    assert _db is not None
+    day_start = datetime.now(timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    ).isoformat(timespec="seconds")
+
+    async def _block(since: str | None) -> dict:
+        out: dict = {}
+        if since:
+            cur = await _db.execute(
+                "SELECT COUNT(*) AS c FROM users WHERE created_at>=?", (since,)
+            )
+        else:
+            cur = await _db.execute("SELECT COUNT(*) AS c FROM users")
+        out["new_users"] = int((await cur.fetchone())["c"])
+        if since:
+            cur = await _db.execute(
+                "SELECT COUNT(*) AS c FROM rolls WHERE created_at>=?", (since,)
+            )
+        else:
+            cur = await _db.execute("SELECT COUNT(*) AS c FROM rolls")
+        out["rolls"] = int((await cur.fetchone())["c"])
+        if since:
+            cur = await _db.execute(
+                "SELECT COUNT(DISTINCT user_id) AS c FROM rolls WHERE created_at>=?",
+                (since,),
+            )
+            cur_st = await _db.execute(
+                "SELECT COUNT(*) AS c FROM starts WHERE created_at>=?", (since,)
+            )
+        else:
+            cur = await _db.execute("SELECT COUNT(DISTINCT user_id) AS c FROM rolls")
+            cur_st = await _db.execute("SELECT COUNT(*) AS c FROM starts")
+        out["active_users"] = int((await cur.fetchone())["c"])
+        out["starts"] = int((await cur_st.fetchone())["c"])
+        out.update(await _event_counts(since))
+
+        q = "SELECT user_id, meta FROM events WHERE name='paid'"
+        qp: tuple = ()
+        if since:
+            q += " AND created_at>=?"
+            qp = (since,)
+        cur2 = await _db.execute(q, qp)
+        stars = 0
+        payers: set[int] = set()
+        for r in await cur2.fetchall():
+            try:
+                meta = json.loads(r["meta"] or "{}")
+                stars += int(meta.get("stars") or 0)
+            except Exception:  # noqa: BLE001 ? ????? meta ?? ?????? ?????? /stats
+                pass
+            payers.add(int(r["user_id"]))
+        out["stars"] = stars
+        out["payers"] = len(payers)
+        return out
+
+    today = await _block(day_start)
+    total = await _block(None)
+    return {"today": today, "all": total}
 
 
 async def add_roll(user_id: int, result: dict) -> int:
@@ -535,6 +754,18 @@ async def forget_user(user_id: int) -> dict[str, int]:
             out[table] = max(0, cur.rowcount)
         except Exception:  # noqa: BLE001 — таблицы может не быть в старой базе
             out[table] = 0
+    try:
+        cur = await _db.execute("DELETE FROM events WHERE user_id=?", (user_id,))
+        out["events"] = max(0, cur.rowcount)
+    except Exception:  # noqa: BLE001 ? ??????? ????? ?? ???? ? ?????? ????
+        out["events"] = 0
+    try:
+        cur = await _db.execute(
+            "DELETE FROM referrals WHERE invitee_id=? OR inviter_id=?", (user_id, user_id)
+        )
+        out["referrals"] = max(0, cur.rowcount)
+    except Exception:  # noqa: BLE001 ? ??????? ????? ?? ???? ? ?????? ????
+        out["referrals"] = 0
     await _db.commit()
     return out
 

@@ -56,29 +56,36 @@ def validate_payload(payload: str) -> tuple[bool, str | None]:
 
 
 async def create_link(bot: Bot, product_key: str, user_id: int) -> str:
-    """Ссылка на оплату для Mini App (Telegram.WebApp.openInvoice)."""
+    """?????? ?? ?????? ??? Mini App (Telegram.WebApp.openInvoice)."""
     product = config.STARS_CATALOG[product_key]
-    return await bot.create_invoice_link(
+    link = await bot.create_invoice_link(
         title=product["title"],
-        description="MOG — развлекательная гача 18+",
+        description="MOG ? ??????????????? ???? 18+",
         payload=_payload(product_key, user_id),
         currency=CURRENCY,
         prices=_prices(product),
     )
-
+    try:
+        await db.log_event(user_id, "invoice_sent", product_key)
+    except Exception:  # noqa: BLE001 ? ????????? ?? ?????? ?????? ??????
+        log.exception("invoice event failed")
+    return link
 
 async def send_invoice(bot: Bot, chat_id: int, product_key: str, user_id: int) -> None:
-    """Счёт прямо в чат (для кнопки в боте)."""
+    """???? ????? ? ??? (??? ?????? ? ????)."""
     product = config.STARS_CATALOG[product_key]
     await bot.send_invoice(
         chat_id=chat_id,
         title=product["title"],
-        description="MOG — развлекательная гача 18+",
+        description="MOG ? ??????????????? ???? 18+",
         payload=_payload(product_key, user_id),
         currency=CURRENCY,
         prices=_prices(product),
     )
-
+    try:
+        await db.log_event(user_id, "invoice_sent", product_key)
+    except Exception:  # noqa: BLE001 ? ????????? ?? ?????? ?????? ??????
+        log.exception("invoice event failed")
 
 async def send_artifact_invoice(
     bot: Bot, chat_id: int, user_id: int, battle_id: int, item: str
@@ -95,6 +102,10 @@ async def send_artifact_invoice(
         currency=CURRENCY,
         prices=[LabeledPrice(label=a["name"], amount=int(a["stars"]))],
     )
+    try:
+        await db.log_event(user_id, "invoice_sent", f"artifact:{item}")
+    except Exception:  # noqa: BLE001 ? ????????? ?? ?????? ?????? ??????
+        log.exception("invoice event failed")
 
 
 async def grant(payload: str) -> dict | None:

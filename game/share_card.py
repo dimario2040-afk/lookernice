@@ -163,8 +163,12 @@ def share_card(
     if handle:
         d.text((MARGIN, y_handle), handle[:28], font=f_handle, fill=ACCENT)
     if link:
-        lw = d.textlength(link, font=f_link)
-        d.text((W - MARGIN - lw, y_handle + 8), link, font=f_link, fill=MUTED)
+        link_size = 34
+        while link_size > 18 and d.textlength(link, font=_font(link_size)) > W - 2 * MARGIN:
+            link_size -= 2
+        f_link_fit = _font(link_size)
+        lw = d.textlength(link, font=f_link_fit)
+        d.text((W - MARGIN - lw, y_handle + 8), link, font=f_link_fit, fill=MUTED)
 
     d.rectangle([MARGIN, y_handle - 34, W - MARGIN, y_handle - 30], fill=TEAL_1)
     f_foot = _font(30)
