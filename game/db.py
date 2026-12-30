@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS users (
     invites_today INTEGER NOT NULL DEFAULT 0,
     invites_day   TEXT    NOT NULL DEFAULT '',
     best_score    REAL    NOT NULL DEFAULT 0,
+    lang          TEXT    NOT NULL DEFAULT '',
     created_at    TEXT    NOT NULL DEFAULT ''
 );
 
@@ -231,6 +232,7 @@ async def init_db() -> None:
     for col, ddl in (
         ("bonus_rolls", "INTEGER NOT NULL DEFAULT 0"),
         ("crit_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("lang", "TEXT NOT NULL DEFAULT ''"),
     ):
         try:
             await _db.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
@@ -296,6 +298,24 @@ async def get_or_create_user(
     await _refresh_daily(user_id)
     cur = await _db.execute("SELECT * FROM users WHERE id=?", (user_id,))
     return dict(await cur.fetchone())
+
+
+async def get_user_lang(user_id: int) -> str:
+    """Сохранённый язык интерфейса ('' если ещё не выбран)."""
+    assert _db is not None
+    cur = await _db.execute("SELECT lang FROM users WHERE id=?", (int(user_id),))
+    row = await cur.fetchone()
+    return str(row["lang"] or "") if row else ""
+
+
+async def set_user_lang(user_id: int, lang: str) -> None:
+    """Сохраняет язык интерфейса пользователя."""
+    assert _db is not None
+    await get_or_create_user(int(user_id))
+    await _db.execute(
+        "UPDATE users SET lang=? WHERE id=?", (str(lang or "")[:8], int(user_id))
+    )
+    await _db.commit()
 
 
 async def has_roll(user_id: int) -> bool:

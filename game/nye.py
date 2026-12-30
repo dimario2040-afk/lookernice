@@ -65,8 +65,74 @@ _PREDICTIONS: dict[str, tuple[str, ...]] = {
 }
 
 
-def prediction_for(tier: str, score: float = 0.0) -> str:
-    """Смешное предсказание на Новый год по тиру."""
-    lines = _PREDICTIONS.get(tier) or _PREDICTIONS["Common"]
+_PREDICTIONS_EN: dict[str, tuple[str, ...]] = {
+    "Common": (
+        "2027 is your quiet-grind year: fewer words, more action.",
+        "Santa put you in the draft list, but your gift is already on its way.",
+        "Your vibe goes up in 2027 — just don't get in your own way.",
+        "The salad is gone, the plan is ready: next year will be easier than it looks.",
+        "Your MOG is still growing: sleep, gym and proper light work wonders.",
+    ),
+    "Rare": (
+        "Unexpected wins are coming in 2027 — keep a straight face when you smile.",
+        "The year will taste better than mayo salad.",
+        "You're on the luck list: someone upstairs already opened the champagne.",
+        "2027 gives you a chance to shine — don't oversleep it.",
+    ),
+    "Epic": (
+        "In 2027 you'll be more popular than the New Year tree on the main square.",
+        "Your vibe is going viral — get ready for attention.",
+        "A year of big charisma: even Santa will ask for a photo.",
+        "2027 is for collecting compliments, not arguing with the mirror.",
+    ),
+    "Legendary": (
+        "In 2027 you're a local legend: walk in like you own the year.",
+        "Fate already gave you bonus aura — don't spend it on doubts.",
+        "This year goes down in history, and you go into someone's chat: “how did you do that?”",
+    ),
+    "Mythic": (
+        "In 2027 you're a meme plot and a role model at once.",
+        "Crit year: Santa personally put you on the legends list.",
+        "Your MOG made history — only up from here.",
+    ),
+}
+
+_PREDICTIONS_ZH: dict[str, tuple[str, ...]] = {
+    "Common": (
+        "2027 是你的默默努力年：少说多做。",
+        "圣诞老人把你写进了草稿名单，但礼物已经在路上。",
+        "新的一年你的气场会上升——别自己拖自己后腿。",
+        "沙拉吃完了，计划也想好了：明年会比看起来更顺。",
+        "你的 MOG 还会涨：睡眠、健身和好光线真的很管用。",
+    ),
+    "Rare": (
+        "2027 会有意外的好运——笑的时候记得稳住表情。",
+        "新的一年会比蛋黄酱沙拉更有滋味。",
+        "你在幸运名单上：楼上已经有人开了香槟。",
+        "2027 会给你发光的机会——别睡过头。",
+    ),
+    "Epic": (
+        "2027 你会比广场上的圣诞树还受欢迎。",
+        "你的气场要上热门了——准备好迎接关注。",
+        "魅力爆棚的一年：连圣诞老人都会找你要合照。",
+        "2027 是用来收集夸奖的，不是用来和镜子吵架的。",
+    ),
+    "Legendary": (
+        "2027 你就是街区传说：走路带风就对了。",
+        "命运已经给你加了光环——别把它浪费在怀疑上。",
+        "这一年会写进历史，而你会被别人私聊问：『你怎么做到的？』",
+    ),
+    "Mythic": (
+        "2027 你既是梗图主角，也是大家学习的榜样。",
+        "暴击之年：圣诞老人亲自把你写进了传奇名单。",
+        "你的 MOG 已经载入史册——接下来只会更高。",
+    ),
+}
+
+
+def prediction_for(tier: str, score: float = 0.0, lang: str = "ru") -> str:
+    """Смешное предсказание на Новый год по тиру (RU/EN/ZH)."""
+    bank = _PREDICTIONS_ZH if lang == "zh" else (_PREDICTIONS_EN if lang == "en" else _PREDICTIONS)
+    lines = bank.get(tier) or bank["Common"]
     idx = int(abs(float(score or 0.0)) * 1000) % len(lines)
     return lines[idx]

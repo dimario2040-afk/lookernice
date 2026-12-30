@@ -15,7 +15,7 @@ import uuid
 from aiogram import Bot
 from aiogram.types import LabeledPrice
 
-from . import config, db, nye
+from . import config, db, i18n, nye
 
 log = logging.getLogger("mog-pay")
 
@@ -31,8 +31,19 @@ def _is_owner(user_id: int) -> bool:
 CURRENCY = "XTR"  # Telegram Stars
 
 
-def _prices(product: dict) -> list[LabeledPrice]:
-    return [LabeledPrice(label=product["title"], amount=int(product["stars"]))]
+async def _user_lang(user_id: int) -> str:
+    try:
+        l = await db.get_user_lang(user_id)
+        if l in i18n.LANGS:
+            return l
+    except Exception:  # noqa: BLE001
+        pass
+    return "ru"
+
+
+def _prices(product: dict, lang: str = "ru", key: str = "") -> list[LabeledPrice]:
+    title = i18n.product_title(lang, key, product["title"]) if key else product["title"]
+    return [LabeledPrice(label=title, amount=int(product["stars"]))]
 
 
 def _payload(product_key: str, user_id: int, extra: tuple = ()) -> str:
@@ -78,12 +89,14 @@ async def create_link(bot: Bot, product_key: str, user_id: int) -> str:
         raise ValueError("Тестовый товар доступен только владельцу")
     if product.get("nye_only") and not nye.is_active():
         raise ValueError("Сезонный товар недоступен")
+    lang = await _user_lang(user_id)
+    title = i18n.product_title(lang, product_key, product["title"])
     link = await bot.create_invoice_link(
-        title=product["title"],
-        description="MOG — развлекательная гача 18+",
+        title=title,
+        description=i18n.t(lang, "pay_desc"),
         payload=_payload(product_key, user_id),
         currency=CURRENCY,
-        prices=_prices(product),
+        prices=_prices(product, lang, product_key),
     )
     try:
         await db.log_event(user_id, "invoice_sent", product_key)
@@ -98,13 +111,15 @@ async def send_invoice(bot: Bot, chat_id: int, product_key: str, user_id: int) -
         raise ValueError("Тестовый товар доступен только владельцу")
     if product.get("nye_only") and not nye.is_active():
         raise ValueError("Сезонный товар недоступен")
+    lang = await _user_lang(user_id)
+    title = i18n.product_title(lang, product_key, product["title"])
     await bot.send_invoice(
         chat_id=chat_id,
-        title=product["title"],
-        description="MOG — развлекательная гача 18+",
+        title=title,
+        description=i18n.t(lang, "pay_desc"),
         payload=_payload(product_key, user_id),
         currency=CURRENCY,
-        prices=_prices(product),
+        prices=_prices(product, lang, product_key),
     )
     try:
         await db.log_event(user_id, "invoice_sent", product_key)
@@ -178,21 +193,18 @@ async def grant(payload: str) -> dict | None:
     return product
 
 
-def grant_text(product: dict) -> str:
+def grant_text(product: dict, lang: str = "ru") -> str:
     if product.get("gift_token"):
-        return "Подарок готов — перешли сообщение другу 👇"
+        return i18n.t(lang, "grant_gift")
     if product.get("artifact_key"):
-        return (
-            f"Артефакт прикреплён к бою #{product['battle_id']}. "
-            "Буст учтётся в табло, когда соперник пришлёт фото."
-        )
+        return i18n.t(lang, "grant_artifact", battle_id=product["battle_id"])
     bits = []
     if product.get("rolls"):
-        bits.append(f"+{product['rolls']} роллов")
+        bits.append(i18n.t(lang, "grant_rolls", n=product["rolls"]))
     if product.get("crit"):
-        bits.append(f"+{product['crit']} крит-токен(ов)")
-    tail = ", ".join(bits) if bits else "спасибо!"
-    msg = f"Начислено: {tail}. Открывай MOG 🎰"
+        bits.append(i18n.t(lang, "grant_crit", n=product["crit"]))
+    tail = ", ".join(bits) if bits else i18n.t(lang, "grant_none")
+    msg = i18n.t(lang, "grant_paid", tail=tail)
     if product.get("crit"):
-        msg += "\n💎 Крит-токен применится автоматически к следующему новому фото в чате."
+        msg += i18n.t(lang, "grant_crit_hint")
     return msg

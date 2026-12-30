@@ -636,13 +636,13 @@ def _friendly_error(exc: Exception) -> str:
 # Провайдер-агностик: любой OpenAI-совместимый endpoint с vision-моделью.
 # Дефолт — Zhipu (z.ai, регистрация по email, бесплатный glm-4.6v-flash).
 # Через env переключается на что угодно (Qwen, Gemini-OAI, OpenRouter…).
-def analyze_with_vlm(photo_bytes: bytes, metrics_text: str) -> str:
+def analyze_with_vlm(photo_bytes: bytes, metrics_text: str, lang: str = "ru") -> str:
     """Отправляет фото + метрики в VLM, возвращает разбор."""
     import base64
 
     b64 = base64.b64encode(photo_bytes).decode("utf-8")
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": SYSTEM_PROMPT + _vlm_lang_note(lang)},
         {
             "role": "user",
             "content": [
@@ -755,7 +755,7 @@ def _extract_text(resp) -> tuple[str, str]:
 
 
 def analyze_simple(
-    photo_bytes: bytes, metrics_text: str, context: str = ""
+    photo_bytes: bytes, metrics_text: str, context: str = "", lang: str = "ru"
 ) -> tuple[str, bool | None]:
     """Короткий разбор простыми словами (первый слой выдачи).
 
@@ -766,13 +766,13 @@ def analyze_simple(
 
     b64 = base64.b64encode(photo_bytes).decode("utf-8")
     try:
-        resp = _simple_call(SIMPLE_PROMPT, b64, metrics_text, context)
+        resp = _simple_call(SIMPLE_PROMPT + _vlm_lang_note(lang), b64, metrics_text, context)
     except Exception as exc:  # noqa: BLE001
         err = str(exc)
         if any(m in err for m in ("1301", "contentFilter", "content_filter", "不安全")):
             log.warning("simple отфильтрован (1301), повторяю с мягким промптом")
             try:
-                resp = _simple_call(SIMPLE_PROMPT_SOFT, b64, metrics_text, context)
+                resp = _simple_call(SIMPLE_PROMPT_SOFT + _vlm_lang_note(lang), b64, metrics_text, context)
             except Exception as exc2:  # noqa: BLE001
                 log.warning("soft тоже не прошёл: %s", str(exc2)[:200])
                 raise
@@ -840,6 +840,74 @@ class _UpdateCounter(BaseMiddleware):
 dp.update.outer_middleware(_UpdateCounter())
 BOT_ME_ID: int | None = None
 _BOT_USERNAME = ""
+_lang_cache: dict[int, str] = {}
+
+
+async def _lang_for(user) -> str:
+    """Язык пользователя: из БД/кэша, при первом контакте — по language_code Telegram."""
+    from game import db as mog_db
+    from game import i18n as mog_i18n
+
+    if isinstance(user, int):
+        uid, code = int(user), None
+    else:
+        uid = int(getattr(user, "id", 0) or 0)
+        code = getattr(user, "language_code", None)
+    if uid <= 0:
+        return mog_i18n.DEFAULT_LANG
+    cached = _lang_cache.get(uid)
+    if cached in mog_i18n.LANGS:
+        return cached
+    lang = ""
+    try:
+        lang = await mog_db.get_user_lang(uid)
+    except Exception:  # noqa: BLE001
+        log.exception("get_user_lang failed")
+    if lang not in mog_i18n.LANGS:
+        lang = mog_i18n.normalize_lang(code)
+        try:
+            await mog_db.set_user_lang(uid, lang)
+        except Exception:  # noqa: BLE001
+            log.exception("set_user_lang failed")
+    _lang_cache[uid] = lang
+    return lang
+
+
+async def _set_lang(user_id: int, lang: str) -> None:
+    from game import db as mog_db
+    from game import i18n as mog_i18n
+
+    if lang not in mog_i18n.LANGS:
+        return
+    _lang_cache[int(user_id)] = lang
+    try:
+        await mog_db.set_user_lang(int(user_id), lang)
+    except Exception:  # noqa: BLE001
+        log.exception("set_user_lang failed")
+
+
+def _lang_keyboard() -> InlineKeyboardMarkup:
+    from game import i18n as mog_i18n
+
+    row = [
+        InlineKeyboardButton(text=mog_i18n.LANG_LABELS[c], callback_data=f"lang:{c}")
+        for c in mog_i18n.LANGS
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=[row])
+
+
+def _vlm_lang_note(lang: str) -> str:
+    if lang == "en":
+        return (
+            "\n\nCRITICAL: Write the entire response in natural English "
+            "(keep the required FACE: yes/no first line and the same structure)."
+        )
+    if lang == "zh":
+        return (
+            "\n\n重要：请用自然、口语化的简体中文写完整回答"
+            "（保留要求的 FACE: yes/no 首行和相同结构）。"
+        )
+    return ""
 # Хэш (chat_id, user_id) → ts: нажал «Я в деле» без ролла, ждём его фото в этом чате.
 _pending_arena: dict[tuple[int, int], float] = {}
 # arena_id → (chat_id, message_id): живое лобби, чтобы редактировать его, а не плодить.
@@ -850,6 +918,7 @@ _ARENA_PENDING_TTL = 15 * 60
 @dp.message(Command("start"))
 async def cmd_start(msg: Message, bot: Bot) -> None:
     from game import growth as mog_growth
+    from game import i18n as mog_i18n
 
     # ⚔️ Deep-link вызов: /start duel_<код> — сразу показываем вызов, без приветствия.
     parts = (msg.text or "").split(maxsplit=1)
@@ -859,6 +928,7 @@ async def cmd_start(msg: Message, bot: Bot) -> None:
         await _start_duel_invite(msg, bot, parsed["code"])
         return
 
+    lang = await _lang_for(msg.from_user)
     ref_note = ""
     src = ""
     if parsed["kind"] == "ref":
@@ -874,10 +944,7 @@ async def cmd_start(msg: Message, bot: Bot) -> None:
             )
             if res == "ok":
                 await mog_db.log_event(msg.from_user.id, "ref_start", str(parsed["ref_id"]))
-                ref_note = (
-                    "\n\n🎁 <b>+1 ролл за приглашение</b> уже начислен — "
-                    "пришли фото и забери свой МОГ."
-                )
+                ref_note = mog_i18n.t(lang, "welcome_ref_note")
         except Exception:  # noqa: BLE001 — реф-метка не должна ломать старт
             log.exception("referral start failed")
         src = ("ref_" + parsed["src"]) if parsed["src"] else "ref"
@@ -893,18 +960,7 @@ async def cmd_start(msg: Message, bot: Bot) -> None:
     except Exception:  # noqa: BLE001 — метка не должна ломать приветствие
         log.exception("start source failed")
 
-    welcome = (
-        "💀 <b>MOG — узнай свой балл.</b>\n\n"
-        "📸 Кинь фото (скрепка → «Фото» или файлом): верну карточку "
-        "с <b>МОГ-баллом</b>, тиром и жёстким вердиктом.\n"
-        "🔒 Фото не записываю на диск и не храню в базе — только балл и хэш.\n"
-        "✅ Перед первым фото попрошу подтвердить 18+ и согласие.\n\n"
-        "⚔️ <code>/mog @друг</code> — публичный батл в чате.\n"
-        "🎰 3 бесплатных ролла в день.\n\n"
-        "🔞 18+ · балл выдуманный, это не оценка внешности. "
-        "Правила — /legal, стереть — /forget."
-        + ref_note
-    )
+    welcome = mog_i18n.t(lang, "welcome") + ref_note
     bot_name = await _bot_username(bot) or "lookernice_bot"
     rows = []
     try:
@@ -912,8 +968,8 @@ async def cmd_start(msg: Message, bot: Bot) -> None:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="🔍 Проверь друга",
-                    url=mog_growth.share_url(ref_url, "Узнай свой МОГ 👇"),
+                    text=mog_i18n.t(lang, "btn_check_friend"),
+                    url=mog_growth.share_url(ref_url, mog_i18n.t(lang, "share_text")),
                 )
             ]
         )
@@ -922,31 +978,40 @@ async def cmd_start(msg: Message, bot: Bot) -> None:
     rows.append(
         [
             InlineKeyboardButton(
-                text="➕ Добавить в чат",
+                text=mog_i18n.t(lang, "btn_add_to_chat"),
                 url=f"https://t.me/{bot_name}?startgroup=s_chat",
             )
         ]
     )
-    rows.append([InlineKeyboardButton(text="🏟 Тестовый турнир", callback_data="tt:new")])
+    rows.append(
+        [InlineKeyboardButton(text=mog_i18n.t(lang, "btn_tournament"), callback_data="tt:new")]
+    )
+    rows.append(
+        [InlineKeyboardButton(text=mog_i18n.t(lang, "btn_language"), callback_data="lang:menu")]
+    )
     await msg.answer(
         welcome, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
     )
-    # 📸 В личке — большая кнопка «Скинуть фото», открывающая выбор снимка.
-    # В группах такие клавиатуры не работают (там просто присылают фото в чат).
+    # 📸 В личке — большая кнопка «Скинуть фото» (EN: Send photo), открывающая выбор снимка.
     if getattr(msg.chat, "type", "") == "private":
         try:
             await msg.answer(
-                "📸 Жми <b>«Скинуть фото»</b> ниже — откроется выбор снимка. "
-                "Или просто отправь фото в чат (скрепка 📎 → «Фото»).",
+                mog_i18n.t(lang, "send_photo_hint"),
                 parse_mode="HTML",
                 reply_markup=ReplyKeyboardMarkup(
-                    keyboard=[[KeyboardButton(text="📸 Скинуть фото", request_photo=True)]],
+                    keyboard=[
+                        [
+                            KeyboardButton(
+                                text=mog_i18n.t(lang, "btn_send_photo"),
+                                request_photo=True,
+                            )
+                        ]
+                    ],
                     resize_keyboard=True,
                 ),
             )
         except Exception:  # noqa: BLE001 — клавиатура не должна ломать /start
             log.exception("request_photo keyboard failed")
-
 
 def _start_source(payload: str) -> str:
     """?start=s_tiktok1 → tiktok1. Мусор и пустое → "" (direct)."""
@@ -987,24 +1052,38 @@ async def cmd_ping(msg: Message, bot: Bot) -> None:
 
 @dp.message(Command("help"))
 async def cmd_help(msg: Message) -> None:
-    await msg.answer(
-        "Как получить охуительный результат:\n"
-        "1. Фото при дневном свете, камера на уровне глаз\n"
-        "2. Нейтральное лицо, губы сомкнуты\n"
-        "3. Без очков, кепок, фильтров и жёсткого ракурса снизу\n\n"
-        "Просто отправь фото в чат 👇\n\n"
-        "⚔️ Бател: ответь на сообщение и напиши /mog — или /mog без ответа "
-        "(открытый вызов, кто примет кнопкой).\n"
-        "   Как кидать: соперник жмёт «Принять» — или просто кидает фото в чат.\n"
-        "   Что получишь: карточку с МОГ и табло боя на картинке "
-        "(оба балла, кто победил, разрыв).\n"
-        "🏆 Арена до 8: /arena в группе.\n"
-        "🏟 Тестовый турнир (соло, до 8 фото): /tournament в личке со мной.\n"
-        "🖼 Карточка в сторис (1080×1920): /card или кнопка под результатом.\n"        "🧹 Забыть мои баллы и согласие: /forget.\n"
-        "🎒 Артефакты в бою: за Stars, буст до +0.5 (есть 🎁 бесплатный раз в день).\n"
-        "🔞 18+ · правила и согласие на обработку данных — /legal",
-    )
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(msg.from_user)
+    await msg.answer(mog_i18n.t(lang, "help"))
+
+
+@dp.message(Command("lang", "language", "язык"))
+async def cmd_lang(msg: Message) -> None:
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(msg.from_user)
+    await msg.answer(mog_i18n.t(lang, "lang_menu"), reply_markup=_lang_keyboard())
+
+
+@dp.callback_query(F.data.startswith("lang:"))
+async def on_lang(cb: CallbackQuery) -> None:
+    from game import i18n as mog_i18n
+
+    code = (cb.data or "").split(":", 1)[-1]
+    if code in mog_i18n.LANGS:
+        await _set_lang(cb.from_user.id, code)
+        lang = code
+    else:
+        lang = await _lang_for(cb.from_user)
+    await cb.answer(mog_i18n.t(lang, "lang_set"))
+    try:
+        await cb.message.edit_text(
+            mog_i18n.t(lang, "lang_set") + "\n\n" + mog_i18n.t(lang, "lang_menu"),
+            reply_markup=_lang_keyboard(),
+        )
+    except Exception:  # noqa: BLE001 — сообщение старое/не изменилось
+        pass
 
 @dp.message(Command("mog"))
 def _photo_cta(*, addressed: bool = True) -> str:
@@ -1097,27 +1176,28 @@ async def cmd_mog(msg: Message) -> None:
 
 
 def _card_keyboard(
-    credits: dict[str, int] | None = None, user_id: int = 0
+    credits: dict[str, int] | None = None, user_id: int = 0, lang: str = "ru"
 ) -> InlineKeyboardMarkup:
-    """Кнопки под МОГ-карточкой. Учитывает подарочные кредиты (бесплатный реролл/студия)."""
+    """Кнопки под МОГ-карточкой (RU/EN/ZH), с учётом подарочных кредитов."""
     from game import growth as mog_growth
+    from game import i18n as mog_i18n
 
     cr = credits or {}
-    reroll_label = "🔄 Ещё раз" + (" — бесплатно 🎁" if cr.get("reroll") else " — 15 ⭐")
-    studio_label = "🎨 Студия" + (" — бесплатно 🎁" if cr.get("studio") else " — 35 ⭐")
+    reroll_label = mog_i18n.t(lang, "btn_reroll_free" if cr.get("reroll") else "btn_reroll_paid")
+    studio_label = mog_i18n.t(lang, "btn_studio_free" if cr.get("studio") else "btn_studio_paid")
     rows = [
         [
-            InlineKeyboardButton(text="⚔️ Сразиться (ссылка)", callback_data="duel_link"),
-            InlineKeyboardButton(text="🏆 Общий баттл", callback_data="arena_quick"),
+            InlineKeyboardButton(text=mog_i18n.t(lang, "btn_duel_link"), callback_data="duel_link"),
+            InlineKeyboardButton(text=mog_i18n.t(lang, "btn_arena_quick"), callback_data="arena_quick"),
         ],
-        [InlineKeyboardButton(text="⚔️ Дуэль 1×1 в чате", callback_data="duel_new")],
+        [InlineKeyboardButton(text=mog_i18n.t(lang, "btn_duel_new"), callback_data="duel_new")],
         [InlineKeyboardButton(text=reroll_label, callback_data="reroll")],
         [InlineKeyboardButton(text=studio_label, callback_data="studio")],
-        [InlineKeyboardButton(text="🎁 Подарить", callback_data="gift")],
-        [InlineKeyboardButton(text="🖼 Карточка в сторис (+1 ролл)", callback_data="card:make")],
-        [InlineKeyboardButton(text="📊 Подробный разбор", callback_data="full_roast")],
-        [InlineKeyboardButton(text="🎯 Слабые места (неон)", callback_data="weakspots")],
-        [InlineKeyboardButton(text="🧬 Замеры (тех)", callback_data="metrics")],
+        [InlineKeyboardButton(text=mog_i18n.t(lang, "btn_gift"), callback_data="gift")],
+        [InlineKeyboardButton(text=mog_i18n.t(lang, "btn_story"), callback_data="card:make")],
+        [InlineKeyboardButton(text=mog_i18n.t(lang, "btn_full_roast"), callback_data="full_roast")],
+        [InlineKeyboardButton(text=mog_i18n.t(lang, "btn_weakspots"), callback_data="weakspots")],
+        [InlineKeyboardButton(text=mog_i18n.t(lang, "btn_metrics"), callback_data="metrics")],
     ]
     if user_id:
         try:
@@ -1128,8 +1208,8 @@ def _card_keyboard(
                 0,
                 [
                     InlineKeyboardButton(
-                        text="🔍 Проверь друга",
-                        url=mog_growth.share_url(ref_url, "Узнай свой МОГ 👇"),
+                        text=mog_i18n.t(lang, "btn_check_friend"),
+                        url=mog_growth.share_url(ref_url, mog_i18n.t(lang, "share_text")),
                     )
                 ],
             )
@@ -1139,14 +1219,15 @@ def _card_keyboard(
 
 
 async def _card_keyboard_for(user_id: int) -> InlineKeyboardMarkup:
-    """Карточка с учётом кредитов юзера (показать «бесплатно 🎁»)."""
+    """Карточка с учётом кредитов и языка юзера."""
     from game import db as mog_db
 
     try:
         credits = await mog_db.get_credits(user_id)
     except Exception:  # noqa: BLE001 — БД не критична для клавиатуры
         credits = {}
-    return _card_keyboard(credits, user_id)
+    lang = await _lang_for(user_id)
+    return _card_keyboard(credits, user_id, lang)
 
 def _duel_keyboard(battle_id: int, *, open_challenge: bool):
     """Кнопка принятия вызова (чат). Для адресного — плюс мини-апп, если есть URL."""
@@ -1585,24 +1666,32 @@ _king_last_at: dict[int, float] = {}
 
 
 async def _announce_new_king(msg: Message, score: float, tier: str, prev_king: dict) -> None:
-    """Публичный анонс в группе: кто-то побил МОГ-рекорд чата."""
+    """Публичный анонс в группе: кто-то побил МОГ-рекорд чата (на языке юзера)."""
+    from game import i18n as mog_i18n
+
     chat_id = int(getattr(getattr(msg, "chat", None), "id", 0) or 0)
     now = time.time()
     if now - _king_last_at.get(chat_id, 0.0) < 30:
         return
     _king_last_at[chat_id] = now
+    lang = await _lang_for(msg.from_user)
     u = msg.from_user
-    name = f"@{u.username}" if getattr(u, "username", "") else (getattr(u, "first_name", "") or "Игрок")
+    name = f"@{u.username}" if getattr(u, "username", "") else (getattr(u, "first_name", "") or "Player")
     prev_uid = int(prev_king.get("user_id") or 0)
     prev_uname = (prev_king.get("username") or "").strip()
-    prev_name = f"@{prev_uname}" if prev_uname else str(prev_king.get("name") or "прошлый король")
+    prev_name = f"@{prev_uname}" if prev_uname else str(prev_king.get("name") or "previous king")
     if prev_uid == getattr(u, "id", 0):
-        head = f"👑 <b>Новый рекорд чата!</b> {_esc(name)} — <b>{_fmt(score)} · {tier}</b>"
+        head = mog_i18n.t(lang, "king_record", name=_esc(name), score=_fmt(score), tier=tier)
     else:
-        head = f"👑 <b>Новый король МОГа в чате!</b>\n{_esc(name)} — <b>{_fmt(score)} · {tier}</b>"
+        head = mog_i18n.t(lang, "king_new", name=_esc(name), score=_fmt(score), tier=tier)
+    prev_line = mog_i18n.t(
+        lang,
+        "king_prev",
+        name=_esc(prev_name),
+        score=_fmt(float(prev_king.get("best") or 0)),
+    )
     await msg.answer(
-        f"{head}\nБыло: {_esc(prev_name)} — {_fmt(float(prev_king.get('best') or 0))}.\n"
-        "Кто сможет побить? Кинь фото или /mog @друг 😈",
+        f"{head}\n{prev_line}\n" + mog_i18n.t(lang, "king_tail"),
         parse_mode="HTML",
     )
 
@@ -1618,6 +1707,7 @@ async def _persist_roll(msg: Message, raw: bytes, score: float, tier: str) -> No
     from game import db as mog_db
     from game import rolls as mog_rolls
 
+    lang = await _lang_for(msg.from_user)
     try:
         await mog_db.get_or_create_user(
             msg.from_user.id, msg.from_user.full_name, msg.from_user.username or ""
@@ -1627,6 +1717,14 @@ async def _persist_roll(msg: Message, raw: bytes, score: float, tier: str) -> No
         result["tier"] = tier
         result["crit"] = tier == "Mythic"
         result["failed"] = False
+        if lang != "ru":
+            import hashlib as _hashlib
+
+            from game import i18n as _mog_i18n
+
+            result["roast"] = _mog_i18n.punchline(
+                lang, int(_hashlib.sha256(raw).hexdigest(), 16) % 8
+            )
         chat_id = int(getattr(getattr(msg, "chat", None), "id", 0) or 0)
         chat_type = str(getattr(getattr(msg, "chat", None), "type", "") or "")
         prev_king = None
@@ -1680,11 +1778,12 @@ async def _persist_roll(msg: Message, raw: bytes, score: float, tier: str) -> No
         bot = getattr(msg, "bot", None)
         if bot is not None:
             try:
+                from game import i18n as mog_i18n
+
+                inv_lang = await _lang_for(inviter_id)
                 await bot.send_message(
                     inviter_id,
-                    "🎉 <b>Твой друг сделал первый МОГ-замер!</b>\n"
-                    "Тебе <b>+1 ролл</b> за приглашение — он уже на счету. "
-                    "Кидай фото или жми /mog в чате.",
+                    mog_i18n.t(inv_lang, "ref_notify"),
                     parse_mode="HTML",
                 )
             except Exception:  # noqa: BLE001 — юзер мог заблокировать бота
@@ -2368,10 +2467,12 @@ async def on_tt_cancel(cb: CallbackQuery, bot: Bot) -> None:
 # ---------------------------------------------------------------- Stars (оплата)
 @dp.message(Command("buy"))
 async def cmd_buy(msg: Message) -> None:
-    """Магазин: список товаров за Telegram Stars."""
+    """Магазин: список товаров за Telegram Stars (RU/EN/ZH)."""
     from game import config as mog_config
+    from game import i18n as mog_i18n
     from game import nye as mog_nye
 
+    lang = await _lang_for(msg.from_user)
     active_nye = mog_nye.is_active()
     is_owner = msg.from_user.id in _owner_ids()
     items = [
@@ -2380,26 +2481,22 @@ async def cmd_buy(msg: Message) -> None:
         if (not p.get("nye_only") or active_nye)
         and (not p.get("test_only") or is_owner)
     ]
-    # Для владельца тестовый товар первым, затем сезонный пак, остальное — по каталогу.
     items.sort(
         key=lambda kv: 0 if kv[1].get("test_only") else (1 if kv[1].get("nye_only") else 2)
     )
     rows = [
         [
             InlineKeyboardButton(
-                text=f"{p['title']} — {p['stars']} ⭐", callback_data=f"buy:{key}"
+                text=f"{mog_i18n.product_title(lang, key, p['title'])} — {p['stars']} ⭐",
+                callback_data=f"buy:{key}",
             )
         ]
         for key, p in items
     ]
-    head = "🛒 <b>Магазин MOG</b>\nОплата в Telegram Stars ⭐. "
     if active_nye:
-        head += (
-            f"🎄 Новогодний сезон {mog_nye.year()}: сезонный пак доступен "
-            "до 8 января."
-        )
+        head = mog_i18n.t(lang, "buy_head_nye", year=mog_nye.year())
     else:
-        head += "Роллы — на случай, когда 3 бесплатных мало."
+        head = mog_i18n.t(lang, "buy_head_default")
     await msg.answer(
         head, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML"
     )
@@ -2445,19 +2542,15 @@ async def on_reroll(cb: CallbackQuery, bot: Bot) -> None:
 
 
 async def _do_reroll(msg: Message, user_id: int) -> None:
-    """После оплаты: детерминированный «перекид» того же фото + запись в БД.
-
-    Раньше реролл брал random и ничего не сохранял: человек платил 15★, видел
-    новый балл, а арена/дуэли продолжали показывать старый. Теперь номер спина
-    берётся из истории (фото → сколько раз крутили), балл считается от него,
-    и результат сразу пишется в роллы.
-    """
+    """После оплаты: детерминированный «перекид» того же фото + запись в БД."""
     from game import db as mog_db
+    from game import i18n as mog_i18n
+    from game import nye as mog_nye
     from game import rolls as mog_rolls
 
+    lang = await _lang_for(user_id)
     data = _pending_photo(user_id)
     if not data:
-        # Оплату не сжигаем: возвращаем реролл кредитом, потратить можно в любой момент.
         try:
             await mog_db.add_credit(user_id, "reroll", 1)
         except Exception:  # noqa: BLE001
@@ -2485,22 +2578,21 @@ async def _do_reroll(msg: Message, user_id: int) -> None:
         log.exception("reroll persist failed")
     arrow = "📈" if score > prev else ("📉" if score < prev else "➡️")
     extra = ""
-    if r.get("roast"):
+    if r.get("roast") and lang == "ru":
         extra += f"\n💬 {_esc(str(r['roast']))}"
     try:
-        from game import nye as mog_nye
-
         if mog_nye.is_active():
-            extra += f"\n🎄 {_esc(mog_nye.prediction_for(tier, score))}"
+            extra += "\n🎄 " + _esc(mog_nye.prediction_for(tier, score, lang))
     except Exception:  # noqa: BLE001 — сезонная строка необязательна
         pass
+    mog_label = mog_i18n.t(lang, "mog_label")
     try:
         card = await asyncio.to_thread(_mog_stamp, raw, score, tier)
         await msg.answer_photo(
             BufferedInputFile(card, filename="mog_card.jpg"),
             caption=(
-                f"🎲 <b>МОГ {_fmt(score)} · {tier}</b>\n"
-                f"🔄 Реролл: было {_fmt(prev)} → стало <b>{_fmt(score)}</b> {arrow}"
+                f"🎲 <b>{mog_label} {_fmt(score)} · {tier}</b>\n"
+                + mog_i18n.t(lang, "reroll_line", prev=_fmt(prev), score=_fmt(score), arrow=arrow)
                 + extra
             ),
             parse_mode="HTML",
@@ -2508,27 +2600,21 @@ async def _do_reroll(msg: Message, user_id: int) -> None:
         )
     except Exception:  # noqa: BLE001
         log.exception("reroll card failed")
-        await msg.answer(f"🔄 Реролл: было {_fmt(prev)} → стало {_fmt(score)} ({tier})")
+        await msg.answer(mog_i18n.t(lang, "reroll_fallback", prev=_fmt(prev), score=_fmt(score), tier=tier))
 
     # 🧠 Обновляем не только цифры, но и описание: новый вердикт под новый балл/тир.
     metrics_text = data[1] if len(data) > 1 else ""
     status_msg = None
     try:
-        status_msg = await msg.answer("🧠 Пересчитываю судьбу после реролла…")
+        status_msg = await msg.answer(mog_i18n.t(lang, "reroll_wait"))
     except Exception:  # noqa: BLE001
         status_msg = None
     new_text = ""
     try:
-        ctx = (
-            f"Это платный переролл того же фото. Новый МОГ: {_fmt(score)} ({tier}), "
-            f"было {_fmt(prev)}. Перепиши разбор ЗАНОВО в настроении нового тира: "
-            "для Common/Rare — дружеский подкол, для Epic — уверенное «почти топ», "
-            "для Legendary/Mythic — восторг и возвышение. Не упоминай цифры, баллы, "
-            "переролл и прошлый разбор. Не повторяй формулировки."
-        )
+        ctx = mog_i18n.t(lang, "reroll_vlm_context", score=_fmt(score), tier=tier, prev=_fmt(prev))
         async with _VLM_SEM:
             new_text, _face = await asyncio.to_thread(
-                analyze_simple, raw, metrics_text, ctx
+                analyze_simple, raw, metrics_text, ctx, lang
             )
     except Exception:  # noqa: BLE001 — реролл уже оплачен, карточка уже ушла
         log.exception("reroll vlm text failed")
@@ -2542,14 +2628,12 @@ async def _do_reroll(msg: Message, user_id: int) -> None:
     if new_text:
         try:
             await msg.answer(
-                new_text
-                + f"\n\n🎲 <b>МОГ {_fmt(score)} · {tier}</b> — новый вердикт после реролла",
+                new_text + "\n\n" + mog_i18n.t(lang, "reroll_new_verdict_tail", score=_fmt(score), tier=tier),
                 parse_mode="HTML",
                 reply_markup=await _card_keyboard_for(user_id),
             )
         except Exception:  # noqa: BLE001
             log.exception("reroll text send failed")
-
 
 # ------------------------------------------------------- ванити-Студия (35 ⭐)
 @dp.callback_query(F.data == "studio")
@@ -2710,6 +2794,7 @@ async def _paid_backup_ping() -> None:
 
 @dp.message(F.successful_payment)
 async def on_paid(msg: Message, bot: Bot) -> None:
+    from game import i18n as mog_i18n
     from game import payments
 
     sp = msg.successful_payment
@@ -2720,6 +2805,7 @@ async def on_paid(msg: Message, bot: Bot) -> None:
         log.info("duplicate successful_payment: %s", sp.invoice_payload)
         return
 
+    lang = await _lang_for(msg.from_user)
     try:
         import json as _json
 
@@ -2730,7 +2816,7 @@ async def on_paid(msg: Message, bot: Bot) -> None:
             "paid",
             _json.dumps({"product": product_key or "", "stars": int(sp.total_amount or 0)}),
         )
-    except Exception:  # noqa: BLE001 — аналитика не должна ломать выдачу товара
+    except Exception:  # noqa: BLE001 — аналитика не должна ломать выдачу
         log.exception("paid event failed")
     if product_key == "reroll" and paid_uid:
         await _do_reroll(msg, paid_uid)
@@ -2745,19 +2831,28 @@ async def on_paid(msg: Message, bot: Bot) -> None:
         await _paid_backup_ping()
         return
     if product:
+        title = mog_i18n.product_title(lang, product_key or "", product["title"])
         await msg.answer(
-            f"✅ Оплачено: <b>{product['title']}</b> ({sp.total_amount} ⭐)\n"
-            f"{payments.grant_text(product)}",
+            mog_i18n.t(
+                lang,
+                "paid_ok",
+                title=_esc(title),
+                stars=sp.total_amount,
+                text=payments.grant_text(product, lang),
+            ),
             parse_mode="HTML",
         )
     else:
         await msg.answer(
-            f"✅ Оплата получена ({sp.total_amount} ⭐), но товар не распознан.\n"
-            f"<code>{sp.invoice_payload}</code>",
+            mog_i18n.t(
+                lang,
+                "paid_unknown",
+                stars=sp.total_amount,
+                payload=sp.invoice_payload,
+            ),
             parse_mode="HTML",
         )
     await _paid_backup_ping()
-
 
 # Добивки после оценки: ровно два предложения, потом дисклеймер.
 # Только самоирония игры: без оскорблений по защищённым признакам и без темы самоповреждения.
@@ -2781,20 +2876,30 @@ def _mog_score_tier(photo_bytes: bytes) -> tuple[float, str]:
     return score, mog_rolls.tier_for(score)
 
 
-def _mog_tag(photo_bytes: bytes, score: float | None = None, tier: str | None = None) -> str:
-    """МОГ-балл + смешная добивка + дисклеймер для любой выдачи (спек §7)."""
+def _mog_tag(
+    photo_bytes: bytes,
+    score: float | None = None,
+    tier: str | None = None,
+    lang: str = "ru",
+) -> str:
+    """МОГ-балл + смешная добивка + дисклеймер (RU/EN/ZH)."""
     import hashlib
 
-    from game import config as mog_config
+    from game import i18n as mog_i18n
 
     if score is None or tier is None:
         score, tier = _mog_score_tier(photo_bytes)
-    punch = _MOG_PUNCHLINES[
-        int(hashlib.sha256(photo_bytes).hexdigest(), 16) % len(_MOG_PUNCHLINES)
-    ]
+    if lang == "ru":
+        punch = _MOG_PUNCHLINES[
+            int(hashlib.sha256(photo_bytes).hexdigest(), 16) % len(_MOG_PUNCHLINES)
+        ]
+    else:
+        idx = int(hashlib.sha256(photo_bytes).hexdigest(), 16) % 8
+        punch = mog_i18n.punchline(lang, idx)
+    label = mog_i18n.t(lang, "mog_label")
     return (
-        f"\n\n🎲 <b>МОГ: {_fmt(score)} · {tier}</b>\n{punch}\n"
-        f"<i>{mog_config.DISCLAIMER}</i>"
+        f"\n\n🎲 <b>{label}: {_fmt(score)} · {tier}</b>\n{punch}\n"
+        f"<i>{mog_i18n.disclaimer(lang)}</i>"
     )
 
 
@@ -3093,34 +3198,44 @@ def _arena_board_image(players: list[dict]) -> bytes | None:
 async def _send_mog_card(
     msg: Message, raw: bytes, score: float, tier: str, battle: dict | None = None
 ) -> bool:
-    """Шлёт фото с печатью «МОГ» (+ табло боя, если это был бой).
-
-    Печать рисуется Pillow'ом; если он недоступен (или сломан) — шлём ИСХОДНОЕ фото
-    с тем же подписью-баллом. Принцип: юзер ВСЕГДА получает картинку, даже если
-    красивость не удалась. Вернёт True, если ушла именно печатная карточка.
-    """
+    """Шлёт фото с печатью «МОГ» (+ табло боя) на языке пользователя."""
     from html import escape as _h
 
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(msg.from_user)
+    mog_label = mog_i18n.t(lang, "mog_label")
     if battle:
         you, foe = battle["you_score"], battle["foe_score"]
         gap = abs(you - foe)
         if battle.get("draw"):
-            head = f"🤝 <b>НИЧЬЯ</b> · {_fmt(you)} vs {_fmt(foe)}"
+            head = mog_i18n.t(lang, "battle_draw", you=_fmt(you), foe=_fmt(foe))
         elif battle.get("you_won"):
-            head = (
-                f"👑 <b>ПОБЕДА</b> над {_h(battle['foe_name'])} · "
-                f"{_fmt(you)} vs {_fmt(foe)} (+{_fmt(gap)})"
+            head = mog_i18n.t(
+                lang,
+                "battle_win",
+                foe=_h(battle["foe_name"]),
+                you=_fmt(you),
+                foe_score=_fmt(foe),
+                gap=_fmt(gap),
             )
         else:
-            head = (
-                f"💀 <b>ПРОИГРЫШ</b> от {_h(battle['foe_name'])} · "
-                f"{_fmt(you)} vs {_fmt(foe)} (-{_fmt(gap)})"
+            head = mog_i18n.t(
+                lang,
+                "battle_lose",
+                foe=_h(battle["foe_name"]),
+                you=_fmt(you),
+                foe_score=_fmt(foe),
+                gap=_fmt(gap),
             )
-        caption = f"{head}\n🎲 МОГ {_fmt(score)} · {tier}\n😏 Табло на картинке — перешли в чат"
+        caption = (
+            f"{head}\n🎲 {mog_label} {_fmt(score)} · {tier}\n"
+            + mog_i18n.t(lang, "battle_tail")
+        )
     else:
         caption = (
-            f"🎲 <b>МОГ {_fmt(score)} · {tier}</b>\n"
-            "😏 Печать стоит — кинь другу"
+            f"🎲 <b>{mog_label} {_fmt(score)} · {tier}</b>\n"
+            + mog_i18n.t(lang, "card_send_friend")
         )
     card: bytes | None = None
     try:
@@ -3138,7 +3253,6 @@ async def _send_mog_card(
         log.exception("answer_photo failed")
         await msg.answer(caption, parse_mode="HTML")
         return False
-
 
 # ───────────────────────── карточка для сторис (1080×1920) ─────────────────
 # Кэш собранных карточек: кнопка «📥 Файлом» отдаёт тот же байт-в-байт файл без
@@ -3159,21 +3273,24 @@ def _story_keep(card: bytes) -> str:
     return token
 
 
-def _streak_line(streak: int) -> str:
+def _streak_line(streak: int, lang: str = "ru") -> str:
     """Строка про серию дней — только когда есть что показать."""
+    from game import i18n as mog_i18n
+
     if streak < 2:
         return ""
-    if streak >= 3:
-        return f"\n🔥 Стрик {streak} дн. подряд — <b>MYTHIC</b>. Не рви серию."
-    return f"\n🔥 Стрик {streak} дн. подряд. Завтра третий — и он даёт MYTHIC."
-
+    key = "streak_3" if streak >= 3 else "streak_2"
+    return mog_i18n.t(lang, key, streak=streak)
 
 async def _send_story_card(msg: Message, user) -> bool:
-    """Вертикальная карточка из последнего разбора: фото, балл, тир, вердикт."""
+    """Вертикальная карточка из последнего разбора (язык юзера, RU/EN/ZH)."""
     from game import db as mog_db
-    from game import share_card as mog_share
+    from game import growth as mog_growth
+    from game import i18n as mog_i18n
     from game import nye as mog_nye
+    from game import share_card as mog_share
 
+    lang = await _lang_for(user)
     data = _pending_photo(user.id)
     try:
         roll = await mog_db.last_roll(user.id)
@@ -3181,18 +3298,18 @@ async def _send_story_card(msg: Message, user) -> bool:
         log.exception("story: last_roll failed")
         roll = None
     if not data or not roll:
-        await msg.answer(
-            "📸 Карточку собираю из последнего разбора: пришли фото — "
-            "и она появится под результатом."
-        )
+        await msg.answer(mog_i18n.t(lang, "story_empty"))
         return False
     score = float(roll["score"])
     tier = str(roll.get("tier") or "")
-    line = _verdict_line(roll.get("roast") or "") or random.choice(_MOG_PUNCHLINES)
+    if lang == "ru":
+        line = _verdict_line(roll.get("roast") or "") or random.choice(_MOG_PUNCHLINES)
+    else:
+        line = mog_i18n.punchline(lang, int(abs(score) * 1000) + int(roll.get("id") or 0))
     username = getattr(user, "username", "") or ""
-    handle = f"@{username}" if username else (getattr(user, "first_name", "") or "мог без имени")
-    from game import growth as mog_growth
-
+    handle = f"@{username}" if username else (
+        getattr(user, "first_name", "") or mog_i18n.t(lang, "mog_label")
+    )
     bot_name = _BOT_USERNAME or "lookernice_bot"
     ref_url = mog_growth.ref_link(bot_name, user.id, "story")
     link = ref_url.replace("https://", "", 1)
@@ -3207,21 +3324,26 @@ async def _send_story_card(msg: Message, user) -> bool:
             link=link,
             festive=mog_nye.is_active(),
             year=mog_nye.year(),
+            lang=lang,
+            footer=mog_i18n.t(lang, "share_footer"),
+            festive_label=mog_i18n.t(lang, "festive_label", year=mog_nye.year()),
         )
     except Exception:  # noqa: BLE001 — рендер не должен ронять ответ
         log.exception("story card render failed")
-        await msg.answer("🖼 Не смог собрать карточку — попробуй ещё раз.")
+        await msg.answer(mog_i18n.t(lang, "story_error"))
         return False
     token = _story_keep(card)
     share_url = mog_growth.share_url(
-        ref_url, f"Мой МОГ {_fmt(score)} · {tier}. А твой?"
+        ref_url,
+        mog_i18n.t(lang, "story_share_text", score=_fmt(score), tier=tier),
     )
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="↗️ Переслать другу", url=share_url)],
+            [InlineKeyboardButton(text=mog_i18n.t(lang, "story_btn_forward"), url=share_url)],
             [
                 InlineKeyboardButton(
-                    text="📥 Файлом (без сжатия)", callback_data=f"card:file:{token}"
+                    text=mog_i18n.t(lang, "story_btn_file"),
+                    callback_data=f"card:file:{token}",
                 )
             ],
         ]
@@ -3231,16 +3353,13 @@ async def _send_story_card(msg: Message, user) -> bool:
         story_bonus = await mog_db.grant_daily_bonus(user.id, "story")
     except Exception:  # noqa: BLE001 — бонус не должен ломать карточку
         log.exception("story bonus failed")
-    bonus_line = (
-        "\n🎁 <b>+1 бонусный ролл</b> за карточку в сторис — уже на счету!"
-        if story_bonus
-        else ""
-    )
+    bonus_line = ("\n" + mog_i18n.t(lang, "story_bonus_line")) if story_bonus else ""
     await msg.answer_photo(
         BufferedInputFile(card, filename="mog_story.jpg"),
         caption=(
-            f"🖼 <b>МОГ {_fmt(score)} · {tier}</b>\n"
-            "1080×1920 — ровно под сторис. Сохрани и выложи." + bonus_line
+            f"🖼 <b>{mog_i18n.t(lang, 'mog_label')} {_fmt(score)} · {tier}</b>\n"
+            + mog_i18n.t(lang, "story_caption")
+            + bonus_line
         ),
         parse_mode="HTML",
         reply_markup=kb,
@@ -3252,7 +3371,6 @@ async def _send_story_card(msg: Message, user) -> bool:
     except Exception:  # noqa: BLE001 — аналитика не должна ломать карточку
         log.exception("story event failed")
     return True
-
 
 @dp.message(Command("card", "сторис"))
 async def cmd_card(msg: Message) -> None:
@@ -3637,9 +3755,11 @@ async def _owner_gate(msg: Message) -> bool:
 
 @dp.message(Command("king", "top", "король"))
 async def cmd_king(msg: Message) -> None:
-    """👑 Топ чата по лучшему МОГу за 7 дней."""
+    """👑 Топ чата по лучшему МОГу за 7 дней (на языке юзера)."""
     from game import db as mog_db
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(msg.from_user)
     chat_id = int(getattr(msg.chat, "id", 0) or 0)
     try:
         top = await mog_db.chat_top(chat_id, days=7, limit=5)
@@ -3648,20 +3768,19 @@ async def cmd_king(msg: Message) -> None:
         await msg.answer("Не смог посчитать топ чата — попробуй позже.")
         return
     if not top:
-        await msg.answer(
-            "👑 <b>Король МОГа</b>\nЗа последние 7 дней в этом чате ещё нет замеров.\n"
-            "Кинь фото — или вызови друга: /mog @друг",
-            parse_mode="HTML",
-        )
+        await msg.answer(mog_i18n.t(lang, "king_empty"), parse_mode="HTML")
         return
     medals = {0: "🥇", 1: "🥈", 2: "🥉"}
-    lines = ["👑 <b>Король МОГа — топ чата за 7 дней</b>", ""]
+    lines = [mog_i18n.t(lang, "king_title"), ""]
     for i, row in enumerate(top):
         uname = (row.get("username") or "").strip()
-        name = f"@{uname}" if uname else str(row.get("name") or "Игрок")
+        name = f"@{uname}" if uname else str(row.get("name") or "Player")
         mark = medals.get(i, f"{i + 1}.")
-        lines.append(f"{mark} {_esc(name)} — <b>{_fmt(float(row['best']))}</b> ({int(row['rolls'])} ролл.)")
-    lines.append("\nОбогнать? Кинь фото или /mog @друг 😈")
+        lines.append(
+            f"{mark} {_esc(name)} — <b>{_fmt(float(row['best']))}</b> "
+            f"({int(row['rolls'])})"
+        )
+    lines.append("\n" + mog_i18n.t(lang, "king_tail_top"))
     await msg.answer("\n".join(lines), parse_mode="HTML")
 
 
@@ -3813,8 +3932,9 @@ async def _send_consent_prompt(
     """Явное согласие 18+ и на обработку фото (152-ФЗ) перед первым замером."""
     import secrets
 
-    from game import legal as mog_legal
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(msg.from_user)
     token = ""
     if raw is not None:
         now = time.time()
@@ -3834,17 +3954,17 @@ async def _send_consent_prompt(
             if oldest == token:
                 break
             _consent_pending.pop(oldest, None)
-    text = "🔞 <b>Перед первым замером — подтверди согласие.</b>\n\n" + mog_legal.consent_short()
+    text = mog_i18n.t(lang, "consent_header") + "\n\n" + mog_i18n.t(lang, "consent_short")
     if hint:
         text += "\n\n" + hint
     elif raw is not None:
-        text += "\n\n👇 Нажми кнопку — сразу пришлю карточку."
+        text += mog_i18n.t(lang, "consent_hint")
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="✅ Мне 18+, я согласен",
-                    callback_data=f"consent:{mog_legal.POLICY_VERSION}:{token}",
+                    text=mog_i18n.t(lang, "consent_button"),
+                    callback_data=f"consent:{mog_i18n.POLICY_VERSION if hasattr(mog_i18n, 'POLICY_VERSION') else '2026-12-30'}:{token}",
                 )
             ]
         ]
@@ -3856,8 +3976,10 @@ async def _send_consent_prompt(
 async def on_consent(cb: CallbackQuery, bot: Bot) -> None:
     """Явное согласие: фиксируем версию и сразу продолжаем отложенное фото."""
     from game import db as mog_db
+    from game import i18n as mog_i18n
     from game import legal as mog_legal
 
+    lang = await _lang_for(cb.from_user)
     parts = (cb.data or "").split(":")
     version = parts[1] if len(parts) > 1 and parts[1] else mog_legal.POLICY_VERSION
     token = parts[2] if len(parts) > 2 else ""
@@ -3865,16 +3987,16 @@ async def on_consent(cb: CallbackQuery, bot: Bot) -> None:
     if entry is not None:
         ts, raw, chat_id, user_id = entry
         if cb.from_user.id != user_id:
-            await cb.answer("Это согласие для другого пользователя.", show_alert=True)
+            await cb.answer(mog_i18n.t(lang, "consent_other"), show_alert=True)
             return
         if time.time() - ts > _CONSENT_TTL:
             _consent_pending.pop(token, None)
             entry = None
-            await cb.answer("Фото уже устарело — пришли его ещё раз.", show_alert=True)
+            await cb.answer(mog_i18n.t(lang, "consent_expired"), show_alert=True)
             return
         _consent_pending.pop(token, None)
     await mog_db.record_consent(cb.from_user.id, version)
-    await cb.answer("✅ Согласие принято")
+    await cb.answer(mog_i18n.t(lang, "consent_ok"))
     try:
         await cb.message.edit_reply_markup(reply_markup=None)
     except Exception:  # noqa: BLE001 — сообщение старое/без клавиатуры
@@ -3885,7 +4007,6 @@ async def on_consent(cb: CallbackQuery, bot: Bot) -> None:
             await _safe_process(cb.message, bot, raw, user=cb.from_user)
         except Exception:  # noqa: BLE001 — разбор не должен молчать
             log.exception("consent continuation failed")
-
 
 # ---------------------------------------------------------------- «есть ли лицо»
 _NO_FACE_TEXT = (
@@ -4358,17 +4479,19 @@ async def _dup_notice(msg: Message, seen: dict) -> None:
 
 
 async def _send_paywall(msg: Message, user_id: int, reason: str = "no_rolls") -> None:
-    """Мягкий пейволл: бесплатные роллы кончились → паки за Stars."""
+    """Мягкий пейволл: бесплатные роллы кончились → паки за Stars (язык юзера)."""
     from game import db as mog_db
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(user_id)
     try:
         await mog_db.log_event(user_id, "paywall_view", reason)
     except Exception:  # noqa: BLE001 — аналитика не должна ломать пейволл
         log.exception("paywall event failed")
     rows = [
-        [InlineKeyboardButton(text="🎒 5 роллов — 25 ⭐", callback_data="buy:rolls_5")],
-        [InlineKeyboardButton(text="🎁 25 роллов — 99 ⭐ (выгоднее)", callback_data="buy:rolls_25")],
-        [InlineKeyboardButton(text="👑 100 роллов — 299 ⭐", callback_data="buy:rolls_100")],
+        [InlineKeyboardButton(text=mog_i18n.t(lang, "paywall_btn_5"), callback_data="buy:rolls_5")],
+        [InlineKeyboardButton(text=mog_i18n.t(lang, "paywall_btn_25"), callback_data="buy:rolls_25")],
+        [InlineKeyboardButton(text=mog_i18n.t(lang, "paywall_btn_100"), callback_data="buy:rolls_100")],
     ]
     try:
         from game import nye as mog_nye
@@ -4378,7 +4501,7 @@ async def _send_paywall(msg: Message, user_id: int, reason: str = "no_rolls") ->
                 0,
                 [
                     InlineKeyboardButton(
-                        text="🎄 Новогодний пак: 25 роллов + крит — 99 ⭐",
+                        text=mog_i18n.t(lang, "paywall_btn_nye"),
                         callback_data="buy:nye_pack",
                     )
                 ],
@@ -4386,14 +4509,10 @@ async def _send_paywall(msg: Message, user_id: int, reason: str = "no_rolls") ->
     except Exception:  # noqa: BLE001
         pass
     await msg.answer(
-        "🎰 <b>Бесплатные роллы на сегодня кончились.</b>\n\n"
-        "Завтра будет ещё 3 — или продолжай сейчас за Telegram Stars ⭐:\n"
-        "• 5 роллов — 25 ⭐\n• 25 роллов — 99 ⭐\n• 100 роллов — 299 ⭐\n\n"
-        "Оплаченные роллы не сгорают и тратятся после бесплатных.",
+        mog_i18n.t(lang, "paywall_text"),
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
-
 
 async def _ensure_roll_or_paywall(msg: Message, user_id: int) -> bool:
     """True — ролл есть (или лимиты выключены). False — пейволл уже отправлен."""
@@ -4439,7 +4558,10 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
     if user is not None:
         msg = _MsgAs(msg, user)
     from game import db as mog_db
+    from game import i18n as mog_i18n
     from game import rolls as mog_rolls
+
+    lang = await _lang_for(msg.from_user)
 
     # Один авторитетный балл на всё: бой, БД и карточка должны показывать ОДНО
     # число. base_score детерминирован; roll() с шумом/критом давал другое число,
@@ -4449,7 +4571,7 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
     # 🧾 Страница текста — не портрет. Режем локально и сразу: без VLM, без
     # ролла, без закрытия боя. Это и есть «МОГ только по людям».
     if await asyncio.to_thread(_looks_like_document, raw):
-        await msg.answer(_NO_FACE_TEXT)
+        await msg.answer(mog_i18n.t(lang, "no_face"))
         return
 
     # 📸 Дедуп в рамках чата: та же картинка (перцептивный хэш) или буквально
@@ -4480,7 +4602,7 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
         return
 
     status = await msg.answer(
-        "📐 Изучаю пропорции…" if BIOMETRY_AVAILABLE else "🧠 Нейронка думает…"
+        mog_i18n.t(lang, "biometry_thinking" if BIOMETRY_AVAILABLE else "thinking")
     )
     tmp_path = ""
     # Нейтральные значения на случай сбоя ДО их вычисления: локальная печать «МОГ»
@@ -4504,7 +4626,7 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
             # Нет лица — не блокируем: разбор всё равно даём (99,9% фото).
             metrics_text = format_metrics(metrics)
             log.info("metrics: %s", metrics_text)
-            await status.edit_text("🧠 Нейронка думает…")
+            await status.edit_text(mog_i18n.t(lang, "thinking"))
         else:
             metrics = {"face_found": False, "error": "biometry_unavailable"}
             metrics_text = format_metrics(metrics)
@@ -4512,7 +4634,7 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
         # 2. Первый слой: разбор простыми словами + проверка «есть ли лицо»
         #    одним и тем же вызовом (отдельный классификатор удвоил бы квоту).
         async with _VLM_SEM:
-            simple, face_ok = await asyncio.to_thread(analyze_simple, raw, metrics_text)
+            simple, face_ok = await asyncio.to_thread(analyze_simple, raw, metrics_text, "", lang)
 
         # 🙈 Нет лица — не МОГаем. Скрин документа, кот или пейзаж в чате не
         # должны превращаться в «разбор внешности»: это выглядит поломкой.
@@ -4521,7 +4643,7 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
                 await status.delete()
             except Exception:  # noqa: BLE001
                 pass
-            await msg.answer(_NO_FACE_TEXT)
+            await msg.answer(mog_i18n.t(lang, "no_face"))
             # Фото не разобрано — снимаем отметку дедупа, чтобы повтор не ушёл
             # в «уже было», и не закрываем бой несуществующим баллом.
             try:
@@ -4565,29 +4687,31 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
         _remember_photo(msg.from_user.id, raw, metrics_text, metrics)
 
         await status.delete()
-        mog_line = _mog_tag(raw, score, tier)
+        mog_line = _mog_tag(raw, score, tier, lang=lang)
         # 🔥 Стрик: причина вернуться завтра вместо «пересдача — завтра».
         try:
             streak = await mog_db.bump_streak(msg.from_user.id)
         except Exception:  # noqa: BLE001 — стрик не должен ломать разбор
             log.exception("streak failed")
             streak = 0
-        mog_line += _streak_line(streak)
+        mog_line += _streak_line(streak, lang)
         try:
             from game import nye as mog_nye
 
             if mog_nye.is_active():
-                mog_line += (
-                    f"\n🎄 <b>Предсказание на {mog_nye.year()}:</b> "
-                    + _esc(mog_nye.prediction_for(tier, score))
+                mog_line += mog_i18n.t(
+                    lang,
+                    "prediction_line",
+                    year=mog_nye.year(),
+                    text=mog_nye.prediction_for(tier, score, lang),
                 )
         except Exception:  # noqa: BLE001 — предсказание не должно ломать разбор
             log.exception("nye prediction failed")
 
         if crit_used:
-            mog_line += "\n💎 <b>Крит-токен использован:</b> гарантированный Mythic!"
+            mog_line += "\n" + mog_i18n.t(lang, "crit_used_line")
         if msg.from_user.id in _owner_ids():
-            mog_line += "\n🛠 Режим разработчика: анлим, роллы не списываются"
+            mog_line += "\n" + mog_i18n.t(lang, "dev_note_line")
 
         # 💾 Сохраняем ролл в БД. Без этого арена и дуэли «не видят» фото:
         # get_best_roll() возвращает пустоту, и вход в игру ругается «сначала фото».
@@ -4607,7 +4731,7 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
         if simple:
             # Футер-вирус: подталкиваем переслать другу (ретеншн).
             await msg.answer(
-                simple + mog_line + "\n\n😏 Перешли другу — пусть тоже узнает правду",
+                simple + mog_line + "\n\n" + mog_i18n.t(lang, "photo_footer"),
                 reply_markup=kb,
                 parse_mode="HTML",
             )
@@ -4615,7 +4739,7 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
             # Простой слой не выдал текст — кнопка жести всё равно живая
             # (у полного разбора лимит больше, может прорваться).
             await msg.answer(
-                "Не разглядел по-простому — жми, разъебу по-полной 👇" + mog_line,
+                mog_i18n.t(lang, "photo_fallback") + mog_line,
                 reply_markup=kb,
                 parse_mode="HTML",
             )
@@ -4676,13 +4800,12 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
 @dp.message(Command("report", "жалоба"))
 async def cmd_report(msg: Message, bot: Bot) -> None:
     """Жалоба/обращение владельцу бота: /report <текст>."""
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(msg.from_user)
     text = (msg.text or "").partition(" ")[2].strip()
     if not text:
-        await msg.answer(
-            "Напиши так: <code>/report что случилось</code> — передам владельцу.\n"
-            "Удалить свои данные: /forget · правила: /legal",
-            parse_mode="HTML",
-        )
+        await msg.answer(mog_i18n.t(lang, "report_usage"), parse_mode="HTML")
         return
     owners = _owner_ids()
     if not owners:
@@ -4702,7 +4825,7 @@ async def cmd_report(msg: Message, bot: Bot) -> None:
         except Exception:  # noqa: BLE001
             log.exception("report notify failed for %s", oid)
     await msg.answer(
-        "✅ Принято, передал владельцу." if delivered else "Не смог доставить обращение. Попробуй позже."
+        mog_i18n.t(lang, "report_sent" if delivered else "report_fail")
     )
 
 
@@ -4712,13 +4835,10 @@ async def on_other(msg: Message) -> None:
     # на каждое сообщение в чате и его выгоняют.
     if msg.chat.type != "private":
         return
-    await msg.answer(
-        "Я понимаю только <b>фото</b>: пришли снимок — верну МОГ-балл и вердикт 📸\n\n"
-        "Удалить свои данные: /forget · Правила и согласие: /legal · "
-        "Помощь: /help · Жалоба владельцу: /report текст",
-        parse_mode="HTML",
-    )
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(msg.from_user)
+    await msg.answer(mog_i18n.t(lang, "other_text"), parse_mode="HTML")
 
 @dp.callback_query(F.data == "full_roast")
 async def on_full_roast(cb: CallbackQuery, bot: Bot) -> None:
@@ -4732,8 +4852,9 @@ async def on_full_roast(cb: CallbackQuery, bot: Bot) -> None:
     status = await cb.message.answer("🧠 Нейронка думает…")
     try:
         # Полный разбор (в треде — сетевой вызов синхронный)
+        _lang = await _lang_for(cb.from_user)
         async with _VLM_SEM:
-            verdict = await asyncio.to_thread(analyze_with_vlm, raw, metrics_text)
+            verdict = await asyncio.to_thread(analyze_with_vlm, raw, metrics_text, _lang)
 
         header = ""
         # Режем длинные ответы под лимит TG (4096)
