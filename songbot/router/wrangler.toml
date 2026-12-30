@@ -25,4 +25,4 @@ binding = "STATE"
 id = "84b72639b8a74a4f99e40545ba19721e"
 
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["* * * * *"]

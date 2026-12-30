@@ -1,32 +1,36 @@
 /**
- * SongBot webhook router (Cloudflare Worker, бесплатный план). v2.1
+ * SongBot webhook router (Cloudflare Worker, бесплатный план). v4
  *
- * Возможности:
- *  - POST /webhook/<secret> — прокси на Render с ретраями холодного старта
- *    внутри одного запроса Telegram (~55с); не разбудили → 503, Telegram
- *    повторит доставку сам.
- *  - POST /defer            — принять отложенную задачу (KV `deferred:<sid>`),
- *    которую бот не смог выполнить сейчас (например, квота ZeroGPU кончилась).
- *  - Cron (каждые 5 минут)  — если отложенная задача созрела, разбудить Render
- *    и вернуть задачу POST /internal/resume (повтор до успеха; KV живёт 7 дней).
- *    Пока задач нет, cron НЕ трогает бэкенд — Render спит и не жжёт 750ч/мес.
- *  - GET / /router-status   — статус воркера.
+ * Ключевая идея: Telegram НИКОГДА не ждёт спящий Render.
  *
- * Env (wrangler.toml [vars] / secrets):
- *   BACKEND_URL          — https://<songbot>.onrender.com (обязательный)
- *   WEBHOOK_SECRET       — secret, общий с ботом (заголовок X-Songbot-Secret)
- *   STATE                — KV binding для отложенных задач
- *   RETRY_BUDGET_MS      — бюджет ретраев вебхука, по умолчанию 55000
- *   RETRY_FIRST_DELAY_MS — пауза после 1-й попытки (по умолчанию 1500)
- *   RETRY_MAX_DELAY_MS   — потолок паузы между попытками (по умолчанию 15000)
- *   RESUME_WAIT_MS       — пауза между попытками доставки отложенной задачи
- *                          (по умолчанию 20000)
+ *  - POST /webhook/<secret>:
+ *      * проверяем X-Telegram-Bot-Api-Secret-Token == WEBHOOK_SECRET;
+ *      * кладём апдейт в KV (inbox:<update_id>, TTL 24ч; повтор по тому же
+ *        update_id просто перезаписывает ключ — идемпотентно);
+ *      * МГНОВЕННО отвечаем 200 Telegram (pending не растёт, ошибок нет);
+ *      * в ctx.waitUntil параллельно пытаемся доставить на Render (тёплый —
+ *        доставится сразу);
+ *  - cron каждую минуту (если есть флаг inbox_flag):
+ *      * забирает inbox:* и POSTит на Render /webhook/<secret> с ретраями,
+ *        пока Render просыпается (cold start 40-90с); 2xx/4xx → удаляем;
+ *        таймаут/5xx → повтор в следующий cron;
+ *  - POST /defer + cron: отложенные задачи (квота ZeroGPU и т.п.) в KV
+ *    deferred:<sid> → в срок будим Render и POST /internal/resume;
+ *  - GET / /router-status — статус.
+ *
+ * Env:
+ *   BACKEND_URL            — https://<songbot>.onrender.com
+ *   WEBHOOK_SECRET         — secret, общий с ботом (и путь, и заголовок)
+ *   STATE                  — KV binding
+ *   INBOX_CRON_BUDGET_MS   — сколько cron-запуск ждёт холодный старт (85000)
+ *   INBOX_FAST_BUDGET_MS   — быстрая попытка после ответа Telegram (25000)
+ *   INBOX_RETRY_WAIT_MS    — пауза между ретраями доставки (8000)
+ *   RESUME_WAIT_MS         — пауза между попытками доставки deferred (20000)
  */
 
-const DEFAULT_RETRY_BUDGET_MS = 55_000;
-const MAX_ATTEMPT_DELAY_MS = 15_000;
-const FIRST_ATTEMPT_DELAY_MS = 1_500;
-const DEFAULT_RESUME_WAIT_MS = 20_000;
+const INBOX_PREFIX = "inbox:";
+const INBOX_FLAG = "inbox_flag";
+const INBOX_TTL_SECONDS = 24 * 3600;
 const DEFERRED_TTL_SECONDS = 7 * 86_400;
 const DUE_TOLERANCE_SECONDS = 15;
 
@@ -50,6 +54,80 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Одна попытка доставить апдейт на бэкенд. handled=true → больше не пробуем. */
+async function forwardUpdate(env, base, item, timeoutMs) {
+  const headers = new Headers();
+  headers.set("content-type", item.ct || "application/json");
+  headers.set("user-agent", "songbot-router/2.0");
+  if (item.secret) headers.set("x-telegram-bot-api-secret-token", item.secret);
+  try {
+    const resp = await fetch(`${base}${item.path}`, {
+      method: "POST",
+      headers,
+      body: item.body,
+      signal: AbortSignal.timeout(Math.max(3000, timeoutMs)),
+    });
+    return { handled: resp.status < 500, status: resp.status };
+  } catch (e) {
+    return { handled: false, status: 0 };
+  }
+}
+
+/** Доставить накопившиеся inbox:*-апдейты в пределах бюджета времени. */
+async function drainInbox(env, base, budgetMs) {
+  if (!env.STATE || !base) return;
+  const retryWait = intEnv(env, "INBOX_RETRY_WAIT_MS", 8000);
+  const deadline = Date.now() + budgetMs;
+  const listing = await env.STATE.list({ prefix: INBOX_PREFIX });
+  if (!listing.keys.length) {
+    try {
+      await env.STATE.delete(INBOX_FLAG);
+    } catch (e) {
+      /* ignore */
+    }
+    return;
+  }
+  for (const key of listing.keys) {
+    const raw = await env.STATE.get(key.name);
+    if (!raw) continue;
+    let item = null;
+    try {
+      item = JSON.parse(raw);
+    } catch (e) {
+      item = null;
+    }
+    if (!item || !item.path || !item.body) {
+      await env.STATE.delete(key.name);
+      continue;
+    }
+    while (Date.now() < deadline) {
+      const left = deadline - Date.now();
+      const res = await forwardUpdate(
+        env,
+        base,
+        item,
+        Math.min(60000, Math.max(5000, left)),
+      );
+      if (res.handled) {
+        await env.STATE.delete(key.name);
+        break;
+      }
+      const rest = deadline - Date.now();
+      if (rest <= 0) break;
+      await sleep(Math.min(retryWait, rest));
+    }
+    if (Date.now() >= deadline) return; // остальное — в следующий cron
+  }
+  const remain = await env.STATE.list({ prefix: INBOX_PREFIX });
+  if (!remain.keys.length) {
+    try {
+      await env.STATE.delete(INBOX_FLAG);
+    } catch (e) {
+      /* ignore */
+    }
+  }
+}
+
 async function deliverDeferred(env, base, item) {
   // Возвращает "ok" | "drop" (4xx — повторять бессмысленно) | "retry".
   const headers = new Headers();
@@ -57,7 +135,7 @@ async function deliverDeferred(env, base, item) {
   headers.set("user-agent", "songbot-router/2.0");
   headers.set("x-songbot-secret", String(env.WEBHOOK_SECRET || ""));
   const payload = JSON.stringify({ sid: item.sid, task: item.task });
-  const waitMs = intEnv(env, "RESUME_WAIT_MS", DEFAULT_RESUME_WAIT_MS);
+  const waitMs = intEnv(env, "RESUME_WAIT_MS", 20_000);
   for (let attempt = 0; attempt < 4; attempt += 1) {
     try {
       const resp = await fetch(`${base}/internal/resume`, {
@@ -76,14 +154,14 @@ async function deliverDeferred(env, base, item) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/router-status")) {
       return jsonResponse({
         ok: true,
         service: "songbot-router",
-        version: 3,
+        version: 4,
         backend: backendUrl(env),
       });
     }
@@ -125,65 +203,75 @@ export default {
     if (!base) {
       return jsonResponse({ ok: false, error: "BACKEND_URL is not configured" }, 500);
     }
-
-    const body = await request.arrayBuffer();
     const pathWithQuery = `${url.pathname}${url.search}`;
-    const budget = intEnv(env, "RETRY_BUDGET_MS", DEFAULT_RETRY_BUDGET_MS);
-    const firstDelay = intEnv(env, "RETRY_FIRST_DELAY_MS", FIRST_ATTEMPT_DELAY_MS);
-    const maxDelay = intEnv(env, "RETRY_MAX_DELAY_MS", MAX_ATTEMPT_DELAY_MS);
-    const start = Date.now();
-    let attempt = 0;
-    let lastStatus = 0;
-    let lastError = "";
+    const secret = request.headers.get("x-telegram-bot-api-secret-token") || "";
+    const expected = String(env.WEBHOOK_SECRET || "");
+    // Если секрет настроен — проверяем сразу здесь (Telegram шлёт его же).
+    if (expected && secret !== expected) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+    const bodyText = await request.text();
+    const ct = request.headers.get("content-type") || "application/json";
 
-    while (Date.now() - start < budget) {
-      attempt += 1;
-      const headers = new Headers();
-      headers.set("content-type", request.headers.get("content-type") || "application/json");
-      headers.set("user-agent", "songbot-router/2.0");
-      const secret = request.headers.get("x-telegram-bot-api-secret-token");
-      if (secret) headers.set("x-telegram-bot-api-secret-token", secret);
-      try {
-        const resp = await fetch(`${base}${pathWithQuery}`, {
-          method: "POST",
-          headers,
-          body,
-        });
-        lastStatus = resp.status;
-        // 2xx/3xx/4xx от бэкенда — ответ по существу, ретраить нечего.
-        // 5xx (Render просыпается) — пробуем ещё в рамках бюджета.
-        if (resp.status < 500) return resp;
-        lastError = `backend ${resp.status}`;
-      } catch (e) {
-        lastStatus = 0;
-        lastError = String(e && e.message ? e.message : e).slice(0, 160);
-      }
-      const elapsed = Date.now() - start;
-      if (elapsed >= budget) break;
-      const delay = Math.min(
-        Math.max(firstDelay * attempt, firstDelay),
-        maxDelay,
+    if (!env.STATE) {
+      // Фолбэк без KV: синхронный прокси (как в v2).
+      const res = await forwardUpdate(
+        env,
+        base,
+        { path: pathWithQuery, secret, ct, body: bodyText },
+        55000,
       );
-      await sleep(Math.min(delay, budget - elapsed));
+      if (res.handled) {
+        return new Response("{}", {
+          status: res.status,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return jsonResponse({ ok: false, error: "backend not reachable (cold start?)" }, 503);
     }
 
-    // Не разбудили за бюджет → 503: Telegram повторит доставку сам,
-    // а бэкенд к тому времени уже стартует от наших попыток.
-    return jsonResponse(
-      {
-        ok: false,
-        error: "backend not reachable (cold start?)",
-        attempts: attempt,
-        last_status: lastStatus,
-        last_error: lastError,
-      },
-      503,
-    );
+    let updateId = 0;
+    try {
+      updateId = Number(JSON.parse(bodyText).update_id) || 0;
+    } catch (e) {
+      updateId = 0;
+    }
+    const key = updateId
+      ? `${INBOX_PREFIX}${updateId}`
+      : `${INBOX_PREFIX}rnd_${crypto.randomUUID()}`;
+    const item = { path: pathWithQuery, secret, ct, body: bodyText };
+    await env.STATE.put(key, JSON.stringify(item), { expirationTtl: INBOX_TTL_SECONDS });
+    try {
+      await env.STATE.put(INBOX_FLAG, "1");
+    } catch (e) {
+      /* ignore */
+    }
+    // Сразу отвечаем Telegram 200; доставку пробуем в фоне (тёплый бэкенд — мгновенно,
+    // холодный — добьёт cron через минуту).
+    if (ctx && typeof ctx.waitUntil === "function") {
+      const fastBudget = intEnv(env, "INBOX_FAST_BUDGET_MS", 25000);
+      ctx.waitUntil(drainInbox(env, base, fastBudget).catch(() => {}));
+    } else {
+      await drainInbox(env, base, intEnv(env, "INBOX_FAST_BUDGET_MS", 25000)).catch(() => {});
+    }
+    return jsonResponse({ ok: true });
   },
 
   async scheduled(event, env, ctx) {
     const base = backendUrl(env);
     if (!base || !env.STATE) return;
+
+    // 1) Входящие апдейты (если есть флаг — значит что-то недоставлено).
+    try {
+      const flag = await env.STATE.get(INBOX_FLAG);
+      if (flag) {
+        await drainInbox(env, base, intEnv(env, "INBOX_CRON_BUDGET_MS", 85000));
+      }
+    } catch (e) {
+      console.warn("songbot-router: inbox drain error", e);
+    }
+
+    // 2) Отложенные задачи (квота ZeroGPU и т.п.).
     const listing = await env.STATE.list({ prefix: "deferred:" });
     const now = Date.now() / 1000;
     for (const key of listing.keys) {

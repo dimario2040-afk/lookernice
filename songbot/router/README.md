@@ -1,62 +1,66 @@
-# SongBot Router — Cloudflare Worker (бесплатно, без карты)
+# SongBot Router — Cloudflare Worker (бесплатно, без карты) v4
 
-Постоянный URL вебхука, который переживает переезды бэкенда, сглаживает
-холодный старт Render Free и **будит Render к сроку отложенных задач**.
+Постоянный URL вебхука, который **никогда не заставляет Telegram ждать спящий
+Render** и будит бэкенд по сообщению.
 
 ```
-Telegram ──POST /webhook/<secret>──▶ Worker ──ретраи внутри запроса──▶ Render
-                                       │
-                                       ├─ 5xx дольше ~55с → 503, Telegram повторит сам
-                                       │
-Бот ──POST /defer (X-Songbot-Secret)──▶ Worker KV `deferred:<sid>` (до 7 дней)
-                                       │
-cron */5 ── есть созревшая задача? ────┴── POST Render /internal/resume ──▶ Render
-                                           (повтор до успеха; пусто = спит)
+Telegram ──POST /webhook/<secret>──▶ Worker ──▶ KV inbox:<update_id> (24ч)
+                                       │              │
+                                       │ мгновенно 200 Telegram
+                                       │              │
+                                       │  waitUntil: доставить на Render (тёплый — сразу)
+                                       │  cron */1: если есть inbox_flag — доставить
+                                       │            с ретраями ~85с (пока Render просыпается)
+                                       ▼
+                                    Render /webhook/<secret>  (dedupe update_id в SQLite)
+
+Бот ──POST /defer──▶ Worker KV deferred:<sid> ──▶ cron: в срок POST /internal/resume
 ```
 
 ## Зачем
 
-- **Холодный старт Render.** Render Free спит через ~15 мин без трафика, первые
-  десятки секунд edge отдаёт 502. Worker ретраит доставку внутри одного запроса
-  Telegram (~55 с); не вышло — 503, Telegram повторит позже.
+- **Мгновенный 200 Telegram.** Апдейт кладётся в KV (`inbox:<update_id>`) и
+  Telegram сразу получает `200 {}` — никаких `pending`, 502 и «Wrong response».
+  Повторная доставка того же `update_id` перезаписывает тот же ключ.
+- **Пробуждение по сообщению.** Получив апдейт, воркер сразу пытается
+  доставить его на Render (в т.ч. разбудить cold start) в `ctx.waitUntil`.
+  Не успел за ~25с — **cron каждую минуту** добивает: флаг `inbox_flag` →
+  list `inbox:*` → POST на Render с ретраями до ~85с, пока Render встаёт.
+  2xx/4xx → ключ удаляется; таймаут/5xx → остаётся до следующего cron.
+  TTL ключа 24ч — апдейт не теряется.
 - **Отложенные задачи.** Если вокальный генератор временно недоступен (квота
-  ZeroGPU, Space лежит), бот откладывает задачу и шлёт её сюда (`/defer`).
-  SQLite на Render эфемерный и теряется при засыпании — поэтому копия задачи
-  живёт в KV. Cron раз в 5 минут проверяет KV; **только если задача созрела**,
-  будит Render и возвращает задачу на `/internal/resume`.
-- **Экономия 750ч/мес.** Cron не пингует бэкенд «просто так» — пустой KV
-  означает, что Render спит. Пинг только под созревшую задачу.
+  ZeroGPU), бот шлёт задачу `/defer` → KV `deferred:<sid>` (7 дней). Cron в
+  срок будит Render и возвращает её на `/internal/resume`.
+- **Экономия 750ч/мес.** Cron сам Render не пингует: читает KV-флаг/список и
+  трогает бэкенд, только когда есть что доставить.
 
 ## Деплой
 
 ```powershell
-# 1. Логин и KV-неймспейс (один раз):
-npx wrangler login
-npx wrangler kv namespace create songbot-router-state
-#    → id вставить в wrangler.toml ([[kv_namespaces]] binding = "STATE")
-
-# 2. Секрет = SONGBOT_WEBHOOK_SECRET бота (тот же, что в URL webhook):
-npx wrangler secret put WEBHOOK_SECRET
-
-# 3. Деплой:
-npx wrangler deploy
+cd songbot/router
+npx wrangler deploy        # KV namespace songbot-router-state уже создан
+# секрет (один раз): npx wrangler secret put WEBHOOK_SECRET  (= SONGBOT_WEBHOOK_SECRET)
 ```
 
 Проверка: `GET https://<worker>/router-status` →
-`{"ok":true,"service":"songbot-router","version":3,"backend":"https://songbot-sne5.onrender.com"}`
+`{"ok":true,"service":"songbot-router","version":4,"backend":"https://songbot-sne5.onrender.com"}`
 
 ## Подключение бота (Render env)
 
 - `SONGBOT_WEBHOOK_URL=https://<worker>/webhook/<SONGBOT_WEBHOOK_SECRET>`
 - `SONGBOT_ROUTER_URL=https://<worker>` — для `/defer`
-- `SONGBOT_WEBHOOK_SECRET` — тот же, что в секрете воркера `WEBHOOK_SECRET`
+- В воркере секрет `WEBHOOK_SECRET` = тот же `SONGBOT_WEBHOOK_SECRET`
+  (воркер сам проверяет заголовок `X-Telegram-Bot-Api-Secret-Token`).
 
-## Эндпоинты
+## Настройки воркера (`[vars]`/env)
 
-| Метод/путь | Назначение |
-|---|---|
-| `POST /webhook/<secret>` | Прокси на Render с ретраями (2xx/4xx — как есть; 5xx — ретрай ~55с) |
-| `POST /defer` | Принять отложенную задачу `{sid, at, task}` (нужен `X-Songbot-Secret`) |
-| `POST /internal/resume` (на Render) | Принимает задачу от cron-обработчика воркера |
-| `GET /router-status` | JSON-статус воркера |
-| cron `*/5` | Возврат созревших отложенных задач; без задач Render не трогает |
+| Переменная | По умолчанию | Смысл |
+|---|---|---|
+| `BACKEND_URL` | — | `https://songbot-sne5.onrender.com` |
+| `INBOX_CRON_BUDGET_MS` | `85000` | сколько cron ждёт холодный старт на доставку inbox |
+| `INBOX_FAST_BUDGET_MS` | `25000` | быстрая фоновая попытка после ответа Telegram |
+| `INBOX_RETRY_WAIT_MS` | `8000` | пауза между ретраями доставки |
+| `RESUME_WAIT_MS` | `20000` | пауза между попытками `/internal/resume` |
+
+Cron: `* * * * *` (раз в минуту; KV-лимиты free: 1 чтение флага/мин = 1440/сутки
+из 100k, list только когда есть недоставленное).
