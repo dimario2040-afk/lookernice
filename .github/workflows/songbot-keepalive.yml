@@ -19,7 +19,7 @@ on:
   schedule:
     - cron: "*/10 * * * *"
   push:
-    branches: [main]
+    branches: [songbot]
   workflow_dispatch:
 
 permissions:
@@ -58,6 +58,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: songbot
 
       - uses: superfly/flyctl-actions/setup-flyctl@master
 
