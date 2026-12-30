@@ -42,8 +42,10 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
     Message,
     PreCheckoutQuery,
+    ReplyKeyboardMarkup,
     WebAppInfo,
 )
 from dotenv import load_dotenv
@@ -927,6 +929,22 @@ async def cmd_start(msg: Message, bot: Bot) -> None:
     await msg.answer(
         welcome, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
     )
+    # 📸 В личке — большая кнопка «Скинуть фото», открывающая выбор снимка.
+    # В группах такие клавиатуры не работают (там просто присылают фото в чат).
+    if getattr(msg.chat, "type", "") == "private":
+        try:
+            await msg.answer(
+                "📸 Жми <b>«Скинуть фото»</b> ниже — откроется выбор снимка. "
+                "Или просто отправь фото в чат (скрепка 📎 → «Фото»).",
+                parse_mode="HTML",
+                reply_markup=ReplyKeyboardMarkup(
+                    keyboard=[[KeyboardButton(text="📸 Скинуть фото", request_photo=True)]],
+                    resize_keyboard=True,
+                ),
+            )
+        except Exception:  # noqa: BLE001 — клавиатура не должна ломать /start
+            log.exception("request_photo keyboard failed")
+
 
 def _start_source(payload: str) -> str:
     """?start=s_tiktok1 → tiktok1. Мусор и пустое → "" (direct)."""
