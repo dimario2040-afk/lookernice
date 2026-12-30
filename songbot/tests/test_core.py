@@ -717,6 +717,43 @@ class BotDiagTests(unittest.TestCase):
         ):
             self.assertFalse(songbot_bot._looks_like_smalltalk(t), t)
 
+    def test_draft_parse_and_card(self) -> None:
+        from songbot import bot as songbot_bot
+
+        draft, err = songbot_bot._parse_draft_input("кот на заводе")
+        self.assertIsNone(err)
+        self.assertIsNotNone(draft)
+        assert draft is not None
+        self.assertEqual(draft["topic"], "кот на заводе")
+        self.assertEqual(draft["custom_lyrics"], "")
+        self.assertIn("Черновик", songbot_bot._draft_card(draft))
+        kb = songbot_bot._draft_kb()
+        datas = [b.callback_data for row in kb.inline_keyboard for b in row]
+        # Генерация — только явной кнопкой «Создать песню» (go), не текстом.
+        self.assertIn("go", datas)
+        self.assertIn("edit:mood", datas)
+        self.assertIn("edit:genre", datas)
+        self.assertIn("edit:vocal", datas)
+
+        lyrics = "Горит завод\nГремит металл"
+        draft2, err2 = songbot_bot._parse_draft_input(lyrics)
+        self.assertIsNone(err2)
+        assert draft2 is not None
+        self.assertEqual(draft2["custom_lyrics"], lyrics)
+        self.assertEqual(draft2["topic"], "Горит завод")
+
+        edit_kb = songbot_bot._edit_kb(songbot_bot.MOODS, "mood")
+        edit_datas = [b.callback_data for row in edit_kb.inline_keyboard for b in row]
+        self.assertTrue(any(d.startswith("mood:") for d in edit_datas))
+        self.assertIn("back", edit_datas)
+
+        bad_draft, bad_err = songbot_bot._parse_draft_input("а")
+        self.assertIsNone(bad_draft)
+        self.assertIsNotNone(bad_err)
+        long_draft, long_err = songbot_bot._parse_draft_input("я" * 5000)
+        self.assertIsNone(long_draft)
+        self.assertIsNotNone(long_err)
+
     def test_ref_link_and_share_kb(self) -> None:
         from songbot import bot as songbot_bot
 

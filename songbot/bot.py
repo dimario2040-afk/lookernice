@@ -142,17 +142,18 @@ PROVIDER_LABEL = {
 HELP_TEXT = (
     "🎵 <b>SongBot</b> — бесплатный генератор песен.\n\n"
     "Как это работает:\n"
-    "• Просто напиши тему сообщением (без команд) — я сам подберу настроение, "
-    "жанр и вокал и сразу возьму песню в работу.\n"
-    "• <b>Свои стихи?</b> Пришли текст в личку несколькими строками (или с тегами "
+    "• Нажми <b>🎵 Создать песню</b> в меню — напиши тему одним сообщением "
+    "или пришли свои стихи.\n"
+    "• Я покажу черновик с настроением, жанром и вокалом — можно поменять "
+    "кнопками, а можно сразу нажать <b>🚀 Создать песню</b>.\n"
+    "• <b>Свои стихи?</b> Пришли текст несколькими строками (или с тегами "
     "[Куплет]/[Припев]) — спою его как есть, без переписывания.\n"
     "• К каждой песне пришлю MP3, текст и полигональное видео 🎬\n"
     "• 🎁 Приглашай друзей: за каждого +2 песни тебе и +1 другу — кнопка «Пригласить друга» в меню.\n"
-    "• /song — если хочешь выбрать всё вручную: тему, настроение, жанр, вокал.\n"
     "• В группах я иногда встреваю с комментарием, когда слышу что-то "
     "НЕУЮТНОЕ. Не обращай внимания 😬\n\n"
     "Команды:\n"
-    "/song — создать песню вручную\n"
+    "/song — создать песню (открыть мастер)\n"
     "/status — что с моей задачей\n"
     "/cancel — отменить текущую задачу\n"
     "/quota — сколько генераций осталось\n"
@@ -202,15 +203,6 @@ def _choice_kb(items: list[tuple[str, str]], prefix: str) -> InlineKeyboardMarku
         rows.append([(label, f"{prefix}:{value}") for value, label in items[i : i + 2]])
     rows.append([("❌ Отмена", "x:form")])
     return _kb(rows)
-
-
-def _confirm_kb() -> InlineKeyboardMarkup:
-    return _kb(
-        [
-            [("🚀 Создать", "go"), ("🔁 Заново", "redo")],
-            [("❌ Отмена", "x:form")],
-        ]
-    )
 
 
 def _task_kb(task_id: int) -> InlineKeyboardMarkup:
@@ -327,115 +319,21 @@ def _looks_like_smalltalk(text: str) -> bool:
 async def _reply_smalltalk(message: Message) -> None:
     low = (message.text or "").lower()
     if any(w in low for w in ("спасибо", "спс", "благодар")):
-        text = "Пожалуйста! 💚 Присылай следующую тему или свои стихи — спою ещё."
+        text = (
+            "Пожалуйста! 💚 Чтобы сделать ещё одну песню — нажми "
+            "<b>🎵 Создать песню</b> в меню."
+        )
     elif any(w in low for w in ("пока", "свидания")):
-        text = "До связи! 👋 Как захочешь новую песню — просто напиши тему."
+        text = "До связи! 👋 Как захочешь новую песню — нажми <b>🎵 Создать песню</b> в меню."
     else:
         text = (
             "Привет! 👋 Я на связи и готов делать песни.\n\n"
-            "Напиши тему одним сообщением — например, «кот на заводе» или «дракон на даче». "
-            "Или пришли свои стихи несколькими строками — спою как есть.\n"
+            "Чтобы начать — нажми <b>🎵 Создать песню</b> в меню ниже.\n"
+            "Дальше напиши тему (например, «кот на заводе») или пришли свои стихи — "
+            "я покажу черновик, и только после кнопки <b>🚀 Создать песню</b> запущу генерацию.\n"
             "Через ~30–60 секунд пришлю MP3, текст и полигональный клип 🎬"
         )
     await _send(message.bot, message.chat.id, text, _main_kb())
-
-
-async def _auto_song_from_text(message: Message, state: FSMContext) -> None:
-    """Свободный текст в личке = сразу заказ песни (без /song и лишних кнопок).
-
-    Многострочный текст или текст с тегами [Куплет]/[Припев]/[Verse] считается
-    готовыми стихами пользователя (уходят в трек как есть, LLM только оформляет
-    название/стиль/caption). Одиночная фраза — тема для LLM.
-    """
-    if not message.from_user:
-        return
-    raw_text = (message.text or "").strip()
-    chat_id = message.chat.id
-    user_id = message.from_user.id
-    custom_lyrics = ""
-    if _looks_like_lyrics(raw_text):
-        if len(raw_text) > 3500:
-            await _send(
-                message.bot,
-                chat_id,
-                f"✂️ Стихи длинноваты ({len(raw_text)} симв.). Сократи до 3500 — и спою как есть.",
-            )
-            return
-        custom_lyrics = raw_text
-        first_line = next(
-            (ln.strip() for ln in raw_text.splitlines() if ln.strip() and not ln.strip().startswith("[")),
-            "",
-        )
-        first_line = re.sub(r"\[[^\]]*\]", "", first_line).strip().strip(".,!?:;-—")
-        topic = (first_line or "свои стихи")[: config.MAX_TOPIC_LEN]
-    else:
-        topic = re.sub(r"\s+", " ", raw_text).strip()
-        if len(topic) < 2:
-            await _send(message.bot, chat_id, "🤔 Слишком коротко. Напиши тему хотя бы пару слов.")
-            return
-        if len(topic) > config.MAX_TOPIC_LEN:
-            await _send(
-                message.bot,
-                chat_id,
-                f"✂️ Тема длинновата ({len(topic)} симв.). Сократи до {config.MAX_TOPIC_LEN} символов.",
-            )
-            return
-    refusal = llm.is_disallowed(topic)
-    if not refusal and custom_lyrics:
-        refusal = llm.is_disallowed(custom_lyrics)
-    if refusal:
-        await _send(message.bot, chat_id, f"🚫 {_esc(refusal)}")
-        return
-    active = await db.get_active_task(user_id)
-    if active:
-        await _send(
-            message.bot,
-            chat_id,
-            f"⏳ Уже есть задача #{active['id']} в работе. /status — подробнее, /cancel — отменить.",
-            _task_kb(active["id"]),
-        )
-        return
-    limit = await _daily_limit(user_id)
-    used = await db.count_user_tasks_today(user_id)
-    if used >= limit:
-        await _send(
-            message.bot,
-            chat_id,
-            f"🎫 Лимит на сегодня исчерпан ({used}/{limit}). "
-            "Пригласи друга — получишь +2 песни, или возвращайся после полуночи по МСК.",
-            _share_kb(user_id),
-        )
-        return
-    params = _infer_song_params(topic)
-    task_id = await db.create_task(
-        user_id=user_id,
-        chat_id=chat_id,
-        topic=topic,
-        mood=params["mood"],
-        genre=params["genre"],
-        vocal=params["vocal"],
-        sid=uuid.uuid4().hex[:12],
-        custom_lyrics=custom_lyrics,
-    )
-    await state.clear()
-    await db.log_event("song", user_id, "lyrics" if custom_lyrics else "topic")
-    pos = await db.queue_position(task_id)
-    eta_text = await _eta_line()
-    lyrics_line = "✍️ Стихи: твои (спою как есть)\n" if custom_lyrics else ""
-    await _send(
-        message.bot,
-        chat_id,
-        "🎼 <b>Принял! Беру в работу:</b>\n"
-        f"📝 Тема: <b>{_esc(topic)}</b>\n"
-        f"🎭 Настроение: {MOOD_LABEL.get(params['mood'], params['mood'])}\n"
-        f"🎸 Жанр: {GENRE_LABEL.get(params['genre'], params['genre'])}\n"
-        f"🎤 Вокал: {VOCAL_LABEL.get(params['vocal'], params['vocal'])}\n"
-        f"{lyrics_line}\n"
-        f"Задача #{task_id} в очереди (позиция {pos}).\n"
-        f"{eta_text}\n\n"
-        "Хочешь выбрать параметры сам — /song. Отмена — /cancel.",
-        _task_kb(task_id),
-    )
 
 
 async def _maybe_ambient_banter(message: Message) -> None:
@@ -656,8 +554,9 @@ async def _start_form(
     await state.set_data({})
     text = (
         "🎤 <b>О чём споём?</b>\n"
-        "Напиши тему одним сообщением — можно абсурд, шутку, про кота, про работу, что угодно.\n\n"
-        "<i>Например: «кот съел пельмени и ушёл в закат» или «залупа в духе покемонов».</i>"
+        "Напиши тему одним сообщением — можно абсурд, шутку, про кота, про работу, что угодно.\n"
+        "Или пришли <b>свои стихи</b> несколькими строками (можно с тегами [Куплет]/[Припев]) — спою как есть.\n\n"
+        "<i>Например: «кот съел пельмени и ушёл в закат».</i>"
     )
     if edit_message is not None:
         await edit_message.edit_text(text, reply_markup=_cancel_kb())
@@ -684,6 +583,148 @@ async def _draft(state: FSMContext) -> dict[str, Any]:
         return dict(await state.get_data())
     except Exception:  # noqa: BLE001
         return {}
+
+
+def _draft_kb() -> InlineKeyboardMarkup:
+    """Клавиатура карточки черновика: генерация — только по «Создать»."""
+    return _kb(
+        [
+            [("🚀 Создать песню", "go"), ("❌ Отмена", "x:form")],
+            [("🎭 Настроение", "edit:mood"), ("🎸 Жанр", "edit:genre")],
+            [("🎤 Вокал", "edit:vocal"), ("✏️ Другая тема", "new")],
+        ]
+    )
+
+
+def _edit_kb(items: list[tuple[str, str]], prefix: str) -> InlineKeyboardMarkup:
+    rows: list[list[tuple[str, str]]] = []
+    for i in range(0, len(items), 2):
+        rows.append([(label, f"{prefix}:{value}") for value, label in items[i : i + 2]])
+    rows.append([("⬅️ Назад", "back")])
+    return _kb(rows)
+
+
+def _draft_card(draft: dict[str, Any]) -> str:
+    lines = [
+        "🎼 <b>Черновик песни</b>",
+        f"📝 Тема: <b>{_esc(str(draft.get('topic') or ''))}</b>",
+    ]
+    cl = str(draft.get("custom_lyrics") or "").strip()
+    if cl:
+        n_lines = len([ln for ln in cl.splitlines() if ln.strip()])
+        lines.append(f"✍️ Стихи: твои ({n_lines} строк — спою как есть)")
+    lines += [
+        f"🎭 Настроение: {MOOD_LABEL.get(str(draft.get('mood') or 'auto'), 'авто')}",
+        f"🎸 Жанр: {GENRE_LABEL.get(str(draft.get('genre') or 'auto'), 'авто')}",
+        f"🎤 Вокал: {VOCAL_LABEL.get(str(draft.get('vocal') or 'auto'), 'авто')}",
+        "",
+        "Всё ок? Жми <b>🚀 Создать песню</b> — или поменяй параметры кнопками.",
+    ]
+    return "\n".join(lines)
+
+
+def _parse_draft_input(raw_text: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Текст пользователя → черновик (тема или свои стихи) либо текст ошибки.
+
+    Никакой генерации здесь нет: черновик показывается с кнопкой «Создать».
+    """
+    raw = (raw_text or "").strip()
+    custom_lyrics = ""
+    if _looks_like_lyrics(raw):
+        if len(raw) > 3500:
+            return None, (
+                f"✂️ Стихи длинноваты ({len(raw)} симв.). Сократи до 3500 — и спою как есть."
+            )
+        custom_lyrics = raw
+        first_line = next(
+            (ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("[")),
+            "",
+        )
+        first_line = re.sub(r"\[[^\]]*\]", "", first_line).strip().strip(".,!?:;-—")
+        topic = (first_line or "свои стихи")[: config.MAX_TOPIC_LEN]
+    else:
+        topic = re.sub(r"\s+", " ", raw).strip()
+        if len(topic) < 2:
+            return None, "🤔 Слишком коротко. Напиши тему хотя бы пару слов."
+        if len(topic) > config.MAX_TOPIC_LEN:
+            return None, (
+                f"✂️ Тема длинновата ({len(topic)} симв.). Сократи до {config.MAX_TOPIC_LEN} символов."
+            )
+    refusal = llm.is_disallowed(topic)
+    if not refusal and custom_lyrics:
+        refusal = llm.is_disallowed(custom_lyrics)
+    if refusal:
+        return None, f"🚫 {_esc(refusal)}"
+    params = _infer_song_params(f"{topic} {custom_lyrics}".strip())
+    return (
+        {
+            "topic": topic,
+            "custom_lyrics": custom_lyrics,
+            "mood": params["mood"],
+            "genre": params["genre"],
+            "vocal": params["vocal"],
+        },
+        None,
+    )
+
+
+async def _set_draft_from_text(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    state: FSMContext,
+    raw_text: str,
+    edit_message: Message | None = None,
+) -> bool:
+    """Разобрать тему/стихи, показать карточку черновика (без генерации)."""
+    draft, err = _parse_draft_input(raw_text)
+    if err or draft is None:
+        if edit_message is not None:
+            try:
+                await edit_message.edit_text(err or "Не понял текст 🤔")
+            except Exception:  # noqa: BLE001
+                await _send(bot, chat_id, err or "Не понял текст 🤔")
+        else:
+            await _send(bot, chat_id, err or "Не понял текст 🤔")
+        return False
+    active = await db.get_active_task(user_id)
+    if active:
+        await state.clear()
+        await _send(
+            bot,
+            chat_id,
+            f"⏳ Уже есть задача #{active['id']} в работе. /status — подробнее, /cancel — отменить.",
+            _task_kb(active["id"]),
+        )
+        return False
+    limit = await _daily_limit(user_id)
+    used = await db.count_user_tasks_today(user_id)
+    if used >= limit:
+        await state.clear()
+        await _send(
+            bot,
+            chat_id,
+            f"🎫 Лимит на сегодня исчерпан ({used}/{limit}). "
+            "Пригласи друга — получишь +2 песни, или возвращайся после полуночи по МСК.",
+            _share_kb(user_id),
+        )
+        return False
+    await state.set_state(SongForm.confirm)
+    await state.set_data(draft)
+    card = _draft_card(draft)
+    if edit_message is not None:
+        try:
+            await edit_message.edit_text(
+                card,
+                parse_mode="HTML",
+                reply_markup=_draft_kb(),
+                disable_web_page_preview=True,
+            )
+            return True
+        except Exception:  # noqa: BLE001
+            pass
+    await _send(bot, chat_id, card, _draft_kb())
+    return True
 
 
 # ---------------------------------------------------------------------- команды
@@ -730,11 +771,10 @@ async def on_start(message: Message, state: FSMContext) -> None:
         "полигональным клипом. <b>Бесплатно.</b>\n\n"
         f"{bonus_note}"
         "<b>Как это работает:</b>\n"
-        "1️⃣ Напиши тему одним сообщением — например, «кот на заводе» или «дракон на даче».\n"
-        "2️⃣ Или пришли свои стихи несколькими строками — спою их как есть.\n"
-        "3️⃣ Через ~30–60 секунд пришлю MP3, текст и видео 🎬\n\n"
-        "👇 <b>Напиши тему или стихи следующим сообщением</b>\n"
-        f"<i>Лимит: {limit} песен в день. /song — выбрать настроение, жанр и вокал вручную.</i>",
+        "1️⃣ Нажми <b>🎵 Создать песню</b> в меню ниже.\n"
+        "2️⃣ Напиши тему (например, «кот на заводе») или пришли свои стихи — покажу черновик.\n"
+        "3️⃣ Проверь и нажми <b>🚀 Создать песню</b> — через ~30–60 сек пришлю MP3, текст и видео 🎬\n\n"
+        f"<i>Лимит: {limit} песен в день. Просто напиши что-нибудь — я открою меню и подскажу, с чего начать.</i>",
         _main_kb(),
     )
 
@@ -846,56 +886,24 @@ async def on_funnel(message: Message) -> None:
 
 @router.message(StateFilter(SongForm.topic), F.text)
 async def on_topic(message: Message, state: FSMContext) -> None:
+    """Пользователь нажал «🎵 Создать песню» и присылает тему или свои стихи."""
+    if not message.from_user:
+        return
     text = message.text or ""
     if text.startswith("/"):
         await _send(message.bot, message.chat.id, "Не знаю такую команду 🤔 Список — /help")
         return
-    topic = re.sub(r"\s+", " ", text).strip()
-    if len(topic) < 2:
-        await _send(message.bot, message.chat.id, "🤔 Слишком коротко. Напиши тему хотя бы пару слов.")
-        return
-    if len(topic) > config.MAX_TOPIC_LEN:
+    if _looks_like_smalltalk(text):
         await _send(
             message.bot,
             message.chat.id,
-            f"✂️ Тема длинновата ({len(topic)} симв.). Сократи до {config.MAX_TOPIC_LEN} символов.",
+            "🤔 Это похоже на приветствие, а не на тему. Напиши, о чём спеть — "
+            "например, «кот на заводе». Или пришли свои стихи несколькими строками.",
+            _cancel_kb(),
         )
         return
-    refusal = llm.is_disallowed(topic)
-    if refusal:
-        await _send(message.bot, message.chat.id, f"🚫 {_esc(refusal)}")
-        return
-    if not message.from_user:
-        return
-    # Повторная проверка лимита: пользователь мог создать задачу в другом окне.
-    active = await db.get_active_task(message.from_user.id)
-    if active:
-        await state.clear()
-        await _send(
-            message.bot,
-            message.chat.id,
-            f"⏳ Уже есть задача #{active['id']} в работе. /status — подробнее, /cancel — отменить.",
-        )
-        return
-    limit = await _daily_limit(message.from_user.id)
-    used = await db.count_user_tasks_today(message.from_user.id)
-    if used >= limit:
-        await state.clear()
-        await _send(
-            message.bot,
-            message.chat.id,
-            f"🎫 Лимит на сегодня исчерпан ({used}/{limit}). Пригласи друга (+2 песни) или возвращайся после полуночи по МСК.",
-            _share_kb(message.from_user.id),
-        )
-        return
-
-    await state.update_data(topic=topic)
-    await state.set_state(SongForm.mood)
-    await _send(
-        message.bot,
-        message.chat.id,
-        f"📝 Тема: <b>{_esc(topic)}</b>\n\nКакое настроение у песни?",
-        _choice_kb(MOODS, "mood"),
+    await _set_draft_from_text(
+        message.bot, message.chat.id, message.from_user.id, state, text
     )
 
 
@@ -912,23 +920,45 @@ async def _step_from(state: FSMContext, step: str) -> str:
     return str(await state.get_state() or "")
 
 
+_EDIT_FIELDS: dict[str, tuple[list[tuple[str, str]], str]] = {
+    "mood": (MOODS, "настроение"),
+    "genre": (GENRES, "жанр"),
+    "vocal": (VOCALS, "вокал"),
+}
+
+
+@router.callback_query(F.data.startswith("edit:"))
+async def cb_edit(cb: CallbackQuery, state: FSMContext) -> None:
+    """Кнопка «Настроение/Жанр/Вокал» на карточке черновика."""
+    field = (cb.data or "").split(":", 1)[1]
+    draft = await _draft(state)
+    if not draft.get("topic"):
+        await cb.answer("Сессия истекла — нажми «🎵 Создать песню»", show_alert=True)
+        return
+    if field not in _EDIT_FIELDS:
+        await cb.answer()
+        return
+    items, title = _EDIT_FIELDS[field]
+    await cb.answer()
+    await _guarded_edit(
+        cb,
+        f"📝 Тема: <b>{_esc(str(draft.get('topic') or ''))}</b>\n\nВыбери {title}:",
+        _edit_kb(items, field),
+    )
+
+
 @router.callback_query(F.data.startswith("mood:"))
 async def cb_mood(cb: CallbackQuery, state: FSMContext) -> None:
     value = (cb.data or "").split(":", 1)[1]
     draft = await _draft(state)
     if not draft.get("topic"):
-        await cb.answer("Сессия истекла — начни заново командой /song", show_alert=True)
+        await cb.answer("Сессия истекла — нажми «🎵 Создать песню»", show_alert=True)
         return
+    draft["mood"] = value
     await state.update_data(mood=value)
-    await _step_from(state, "genre")
+    await _step_from(state, "confirm")
     await cb.answer()
-    await _guarded_edit(
-        cb,
-        f"📝 Тема: <b>{_esc(draft['topic'])}</b>\n"
-        f"🎭 Настроение: {MOOD_LABEL.get(value, value)}\n\n"
-        "Выбери жанр:",
-        _choice_kb(GENRES, "genre"),
-    )
+    await _guarded_edit(cb, _draft_card(draft), _draft_kb())
 
 
 @router.callback_query(F.data.startswith("genre:"))
@@ -936,19 +966,13 @@ async def cb_genre(cb: CallbackQuery, state: FSMContext) -> None:
     value = (cb.data or "").split(":", 1)[1]
     draft = await _draft(state)
     if not draft.get("topic"):
-        await cb.answer("Сессия истекла — начни заново командой /song", show_alert=True)
+        await cb.answer("Сессия истекла — нажми «🎵 Создать песню»", show_alert=True)
         return
+    draft["genre"] = value
     await state.update_data(genre=value)
-    await _step_from(state, "vocal")
+    await _step_from(state, "confirm")
     await cb.answer()
-    await _guarded_edit(
-        cb,
-        f"📝 Тема: <b>{_esc(draft['topic'])}</b>\n"
-        f"🎭 Настроение: {MOOD_LABEL.get(draft.get('mood', 'auto'), 'авто')}\n"
-        f"🎸 Жанр: {GENRE_LABEL.get(value, value)}\n\n"
-        "Какой вокал?",
-        _choice_kb(VOCALS, "vocal"),
-    )
+    await _guarded_edit(cb, _draft_card(draft), _draft_kb())
 
 
 @router.callback_query(F.data.startswith("vocal:"))
@@ -956,21 +980,23 @@ async def cb_vocal(cb: CallbackQuery, state: FSMContext) -> None:
     value = (cb.data or "").split(":", 1)[1]
     draft = await _draft(state)
     if not draft.get("topic"):
-        await cb.answer("Сессия истекла — начни заново командой /song", show_alert=True)
+        await cb.answer("Сессия истекла — нажми «🎵 Создать песню»", show_alert=True)
         return
+    draft["vocal"] = value
     await state.update_data(vocal=value)
     await _step_from(state, "confirm")
     await cb.answer()
-    await _guarded_edit(
-        cb,
-        "🎼 <b>Проверь заказ:</b>\n\n"
-        f"📝 Тема: <b>{_esc(draft['topic'])}</b>\n"
-        f"🎭 Настроение: {MOOD_LABEL.get(draft.get('mood', 'auto'), 'авто')}\n"
-        f"🎸 Жанр: {GENRE_LABEL.get(draft.get('genre', 'auto'), 'авто')}\n"
-        f"🎤 Вокал: {VOCAL_LABEL.get(value, value)}\n\n"
-        "Запускаем генерацию?",
-        _confirm_kb(),
-    )
+    await _guarded_edit(cb, _draft_card(draft), _draft_kb())
+
+
+@router.callback_query(F.data == "back")
+async def cb_back(cb: CallbackQuery, state: FSMContext) -> None:
+    draft = await _draft(state)
+    if not draft.get("topic"):
+        await cb.answer("Сессия истекла — нажми «🎵 Создать песню»", show_alert=True)
+        return
+    await cb.answer()
+    await _guarded_edit(cb, _draft_card(draft), _draft_kb())
 
 
 @router.callback_query(F.data == "redo")
@@ -984,7 +1010,7 @@ async def cb_redo(cb: CallbackQuery, state: FSMContext) -> None:
 async def cb_cancel_form(cb: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     await cb.answer("Отменено")
-    await _guarded_edit(cb, "❌ Отменено. Когда захочешь — /song.", _main_kb())
+    await _guarded_edit(cb, "❌ Отменено. Когда захочешь — нажми «🎵 Создать песню».", _main_kb())
 
 
 @router.callback_query(F.data == "go")
@@ -992,7 +1018,7 @@ async def cb_go(cb: CallbackQuery, state: FSMContext) -> None:
     draft = await _draft(state)
     topic = draft.get("topic")
     if not topic or not cb.from_user or cb.message is None:
-        await cb.answer("Сессия истекла — начни заново командой /song", show_alert=True)
+        await cb.answer("Сессия истекла — нажми «🎵 Создать песню»", show_alert=True)
         return
     user_id = cb.from_user.id
     active = await db.get_active_task(user_id)
@@ -1016,6 +1042,7 @@ async def cb_go(cb: CallbackQuery, state: FSMContext) -> None:
             _share_kb(user_id),
         )
         return
+    custom_lyrics = str(draft.get("custom_lyrics") or "")
     task_id = await db.create_task(
         user_id=user_id,
         chat_id=cb.message.chat.id,
@@ -1024,18 +1051,21 @@ async def cb_go(cb: CallbackQuery, state: FSMContext) -> None:
         genre=str(draft.get("genre") or "auto"),
         vocal=str(draft.get("vocal") or "auto"),
         sid=uuid.uuid4().hex[:12],
+        custom_lyrics=custom_lyrics,
     )
     await state.clear()
-    await db.log_event("song", user_id, "form")
+    await db.log_event("song", user_id, "lyrics" if custom_lyrics else "form")
     pos = await db.queue_position(task_id)
     await cb.answer("Принято!")
     eta_text = await _eta_line()
     await _guarded_edit(
         cb,
         "✅ <b>Принято!</b>\n"
-        f"Задача #{task_id} в очереди (позиция {pos}).\n"
+        f"📝 Тема: <b>{_esc(topic)}</b>\n"
+        + ("✍️ Стихи: твои (спою как есть)\n" if custom_lyrics else "")
+        + f"Задача #{task_id} в очереди (позиция {pos}).\n"
         f"{eta_text}\n"
-        "Пришлю сюда аудио, обложку и текст.\n\n"
+        "Пришлю сюда MP3, текст и полигональный клип 🎬\n\n"
         "Статус — /status, отмена — /cancel.",
         _task_kb(task_id),
     )
@@ -1143,36 +1173,33 @@ async def on_free_text(message: Message, state: FSMContext) -> None:
 
     st = await state.get_state()
     is_group = message.chat.type in ("group", "supergroup")
+    raw_text = message.text or ""
 
     # В группах бот не делает песни из каждого сообщения: он либо продолжает
-    # форму /song (если она открыта), либо «слышит НЕУЮТНОЕ» и иногда встревает.
+    # мастер /song (если он открыт), либо «слышит НЕУЮТНОЕ» и иногда встревает.
     if is_group:
         if st is not None:
             draft = await _draft(state)
-            if st == SongForm.mood.state:
+            if draft.get("topic"):
+                await _send(
+                    message.bot,
+                    message.chat.id,
+                    _draft_card(draft),
+                    _draft_kb(),
+                )
+            elif st == SongForm.mood.state:
                 await _send(message.bot, message.chat.id, "Выбери настроение кнопкой ниже 👇", _choice_kb(MOODS, "mood"))
             elif st == SongForm.genre.state:
                 await _send(message.bot, message.chat.id, "Выбери жанр кнопкой ниже 👇", _choice_kb(GENRES, "genre"))
             elif st == SongForm.vocal.state:
                 await _send(message.bot, message.chat.id, "Выбери вокал кнопкой ниже 👇", _choice_kb(VOCALS, "vocal"))
-            elif st == SongForm.confirm.state and draft.get("topic"):
-                await _send(
-                    message.bot,
-                    message.chat.id,
-                    f"Подтверди заказ кнопкой 👇 (тема: {_esc(draft.get('topic', ''))})",
-                    _confirm_kb(),
-                )
         else:
             await _maybe_ambient_banter(message)
         return
 
-    # Личка: приветствия/спасибо — не тема для песни, отвечаем онбордингом.
-    raw_text = message.text or ""
-    if st is None and _looks_like_smalltalk(raw_text):
-        await _reply_smalltalk(message)
-        return
-
-    # Личка: «как MOG-бот» — любое сообщение-тема сразу идёт в работу.
+    # Личка: любое свободное сообщение — только повод для взаимодействия,
+    # но НЕ запуск генерации. Генерация идёт строго через «🎵 Создать песню» →
+    # тема/стихи → черновик → «🚀 Создать песню».
     active = await db.get_active_task(message.from_user.id)
     if active:
         text = _status_text(active)
@@ -1182,24 +1209,24 @@ async def on_free_text(message: Message, state: FSMContext) -> None:
         return
     if st is not None:
         draft = await _draft(state)
-        if st == SongForm.mood.state:
-            await _send(message.bot, message.chat.id, "Выбери настроение кнопкой ниже 👇", _choice_kb(MOODS, "mood"))
+        if draft.get("topic"):
+            await _send(message.bot, message.chat.id, _draft_card(draft), _draft_kb())
             return
-        if st == SongForm.genre.state:
-            await _send(message.bot, message.chat.id, "Выбери жанр кнопкой ниже 👇", _choice_kb(GENRES, "genre"))
-            return
-        if st == SongForm.vocal.state:
-            await _send(message.bot, message.chat.id, "Выбери вокал кнопкой ниже 👇", _choice_kb(VOCALS, "vocal"))
-            return
-        if st == SongForm.confirm.state and draft.get("topic"):
-            await _send(
-                message.bot,
-                message.chat.id,
-                f"Подтверди заказ кнопкой 👇 (тема: {_esc(draft.get('topic', ''))})",
-                _confirm_kb(),
-            )
-            return
-    await _auto_song_from_text(message, state)
+        # Состояние без черновика (например, после рестарта) — сбрасываем и
+        # показываем меню, чтобы пользователь прошёл путь заново.
+        await state.clear()
+    if _looks_like_smalltalk(raw_text):
+        await _reply_smalltalk(message)
+        return
+    await _send(
+        message.bot,
+        message.chat.id,
+        "👋 Принял сообщение! Чтобы сделать песню — нажми <b>🎵 Создать песню</b> в меню.\n"
+        "Дальше напиши тему или пришли свои стихи, проверь черновик и запусти генерацию кнопкой "
+        "<b>🚀 Создать песню</b>.\n\n"
+        "Через ~30–60 секунд пришлю MP3, текст и полигональный клип 🎬",
+        _main_kb(),
+    )
 
 
 @router.message()
@@ -1228,8 +1255,8 @@ async def on_any_other(message: Message, state: FSMContext) -> None:
     await _send(
         message.bot,
         message.chat.id,
-        "🙂 Я понимаю только текст. Напиши тему словами — например, "
-        "«песня про кота на заводе» — и я сразу возьму её в работу.\n"
+        "🙂 Я понимаю только текст. Нажми <b>🎵 Создать песню</b> в меню, "
+        "чтобы выбрать тему или прислать свои стихи.\n"
         "Что я умею — /help.",
         _main_kb(),
     )
