@@ -691,6 +691,14 @@ class BotDiagTests(unittest.TestCase):
             songbot_bot._looks_like_lyrics("Текст без переносов [Куплет 1] и припев [Припев]")
         )
 
+    def test_looks_like_smalltalk(self) -> None:
+        from songbot import bot as songbot_bot
+
+        for t in ("привет", "Привет!", "здравствуйте", "привет, как дела?", "спасибо", "пока"):
+            self.assertTrue(songbot_bot._looks_like_smalltalk(t), t)
+        for t in ("песня про кота", "привет кот", "кот\nпёс", "дракон на даче", ""):
+            self.assertFalse(songbot_bot._looks_like_smalltalk(t), t)
+
     def test_ref_link_and_share_kb(self) -> None:
         from songbot import bot as songbot_bot
 

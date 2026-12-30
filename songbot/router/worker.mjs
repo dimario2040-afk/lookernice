@@ -54,6 +54,21 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Вызов Telegram Bot API (typing/заметка о холодном старте); без токена — no-op. */
+async function tgCall(env, method, payload) {
+  const token = String(env.TELEGRAM_TOKEN || "");
+  if (!token) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch (e) {
+    /* ignore */
+  }
+}
+
 /** Одна попытка доставить апдейт на бэкенд. handled=true → больше не пробуем. */
 async function forwardUpdate(env, base, item, timeoutMs) {
   const headers = new Headers();
@@ -100,17 +115,32 @@ async function drainInbox(env, base, budgetMs) {
       await env.STATE.delete(key.name);
       continue;
     }
+    let notified = false;
     while (Date.now() < deadline) {
       const left = deadline - Date.now();
       const res = await forwardUpdate(
         env,
         base,
         item,
-        Math.min(60000, Math.max(5000, left)),
+        Math.min(15000, Math.max(5000, left)),
       );
       if (res.handled) {
         await env.STATE.delete(key.name);
         break;
+      }
+      // Бэкенд спит/грузится: показываем пользователю статус «просыпаюсь».
+      if (item.chat_id) {
+        if (!notified) {
+          notified = true;
+          await tgCall(env, "sendMessage", {
+            chat_id: item.chat_id,
+            text: "⏳ Секунду, просыпаюсь после сна (~40–60 сек) — сейчас отвечу…",
+          });
+        }
+        await tgCall(env, "sendChatAction", {
+          chat_id: item.chat_id,
+          action: "typing",
+        });
       }
       const rest = deadline - Date.now();
       if (rest <= 0) break;
@@ -231,15 +261,26 @@ export default {
     }
 
     let updateId = 0;
+    let chatId = 0;
     try {
-      updateId = Number(JSON.parse(bodyText).update_id) || 0;
+      const upd = JSON.parse(bodyText);
+      updateId = Number(upd.update_id) || 0;
+      chatId = Number(
+        (upd.message && upd.message.chat && upd.message.chat.id) ||
+          (upd.edited_message && upd.edited_message.chat && upd.edited_message.chat.id) ||
+          (upd.callback_query &&
+            upd.callback_query.message &&
+            upd.callback_query.message.chat &&
+            upd.callback_query.message.chat.id) ||
+          0,
+      );
     } catch (e) {
       updateId = 0;
     }
     const key = updateId
       ? `${INBOX_PREFIX}${updateId}`
       : `${INBOX_PREFIX}rnd_${crypto.randomUUID()}`;
-    const item = { path: pathWithQuery, secret, ct, body: bodyText };
+    const item = { path: pathWithQuery, secret, ct, body: bodyText, chat_id: chatId };
     await env.STATE.put(key, JSON.stringify(item), { expirationTtl: INBOX_TTL_SECONDS });
     try {
       await env.STATE.put(INBOX_FLAG, "1");

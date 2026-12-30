@@ -59,7 +59,10 @@ function updateRequest(secret = "s3cret") {
       "content-type": "application/json",
       "x-telegram-bot-api-secret-token": secret,
     },
-    body: JSON.stringify({ update_id: 1, message: { text: "hi" } }),
+    body: JSON.stringify({
+      update_id: 1,
+      message: { text: "hi", chat: { id: 1, type: "private" } },
+    }),
   });
 }
 
@@ -259,6 +262,28 @@ function bodyToText(body) {
   await worker.scheduled({}, env, {});
   assert.equal(await env.STATE.get("deferred:bad"), null);
   console.log("ok: deferred retry on 5xx, drop on 4xx");
+}
+
+// 12. Холодный старт: typing + одноразовая заметка «просыпаюсь» в чат.
+{
+  const env = makeEnv({ TELEGRAM_TOKEN: "123:abc" });
+  const tgCalls = [];
+  installFetch((n, url, init) => {
+    if (url.startsWith("https://api.telegram.org/")) {
+      tgCalls.push({ url, body: JSON.parse(String(init.body)) });
+      return new Response('{"ok":true}', { status: 200 });
+    }
+    return new Response("bad gateway", { status: 502 });
+  });
+  const pending = [];
+  await worker.fetch(updateRequest(), env, { waitUntil: (p) => pending.push(p) });
+  await Promise.all(pending);
+  const notices = tgCalls.filter((c) => c.url.includes("/sendMessage"));
+  assert.equal(notices.length, 1, "уведомление о пробуждении отправляется один раз");
+  assert.equal(notices[0].body.chat_id, 1);
+  assert.match(notices[0].body.text, /просыпаюсь/);
+  assert.ok(tgCalls.some((c) => c.url.includes("/sendChatAction")));
+  console.log("ok: cold start sends one-time wake notice + typing");
 }
 
 console.log("ALL ROUTER TESTS PASSED");
