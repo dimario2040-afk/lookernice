@@ -2375,6 +2375,10 @@ async def on_reroll(cb: CallbackQuery, bot: Bot) -> None:
     if _pending_photo(cb.from_user.id) is None:
         await cb.answer("📸 Фото уже вышло из памяти — просто кинь его заново.", show_alert=True)
         return
+    if cb.from_user.id in _owner_ids():
+        await cb.answer("🛠 Режим разработчика: реролл бесплатно")
+        await _do_reroll(cb.message, cb.from_user.id)
+        return
     # 🎁 Подарочный кредит — реролл бесплатно (без счёта).
     if await mog_db.spend_credit(cb.from_user.id, "reroll"):
         await cb.answer("🎁 Реролл бесплатный — считаю!")
@@ -2427,6 +2431,16 @@ async def _do_reroll(msg: Message, user_id: int) -> None:
     except Exception:  # noqa: BLE001 — карточку всё равно отдаём
         log.exception("reroll persist failed")
     arrow = "📈" if score > prev else ("📉" if score < prev else "➡️")
+    extra = ""
+    if r.get("roast"):
+        extra += f"\n💬 {_esc(str(r['roast']))}"
+    try:
+        from game import nye as mog_nye
+
+        if mog_nye.is_active():
+            extra += f"\n🎄 {_esc(mog_nye.prediction_for(tier, score))}"
+    except Exception:  # noqa: BLE001 — сезонная строка необязательна
+        pass
     try:
         card = await asyncio.to_thread(_mog_stamp, raw, score, tier)
         await msg.answer_photo(
@@ -2434,6 +2448,7 @@ async def _do_reroll(msg: Message, user_id: int) -> None:
             caption=(
                 f"🎲 <b>МОГ {_fmt(score)} · {tier}</b>\n"
                 f"🔄 Реролл: было {_fmt(prev)} → стало <b>{_fmt(score)}</b> {arrow}"
+                + extra
             ),
             parse_mode="HTML",
             reply_markup=await _card_keyboard_for(user_id),
@@ -2452,6 +2467,10 @@ async def on_studio(cb: CallbackQuery, bot: Bot) -> None:
 
     if _pending_photo(cb.from_user.id) is None:
         await cb.answer("📸 Фото уже вышло из памяти — кинь его заново.", show_alert=True)
+        return
+    if cb.from_user.id in _owner_ids():
+        await cb.answer("🛠 Режим разработчика: Студия бесплатно")
+        await _do_studio(cb.message, cb.from_user.id)
         return
     # 🎁 Подарочный кредит — Студия бесплатно (без счёта).
     if await mog_db.spend_credit(cb.from_user.id, "studio"):
@@ -4195,6 +4214,8 @@ async def _ensure_roll_or_paywall(msg: Message, user_id: int) -> bool:
     from game import config as mog_config
     from game import db as mog_db
 
+    if user_id in _owner_ids():
+        return True  # 🛠 владелец/разработчик — без лимитов
     if not mog_config.ENFORCE_ROLLS:
         return True
     try:
@@ -4216,6 +4237,8 @@ async def _consume_roll(user_id: int) -> bool:
     from game import config as mog_config
     from game import db as mog_db
 
+    if user_id in _owner_ids():
+        return True  # 🛠 владелец/разработчик — роллы не списываются
     if not mog_config.ENFORCE_ROLLS:
         return True
     try:
@@ -4377,6 +4400,8 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
 
         if crit_used:
             mog_line += "\n💎 <b>Крит-токен использован:</b> гарантированный Mythic!"
+        if msg.from_user.id in _owner_ids():
+            mog_line += "\n🛠 Режим разработчика: анлим, роллы не списываются"
 
         # 💾 Сохраняем ролл в БД. Без этого арена и дуэли «не видят» фото:
         # get_best_roll() возвращает пустоту, и вход в игру ругается «сначала фото».
