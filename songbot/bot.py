@@ -552,6 +552,7 @@ async def _start_form(
         return
     await state.set_state(SongForm.topic)
     await state.set_data({})
+    log.info("Мастер песни: старт (user=%s)", user_id)
     text = (
         "🎤 <b>О чём споём?</b>\n"
         "Напиши тему одним сообщением — можно абсурд, шутку, про кота, про работу, что угодно.\n"
@@ -711,6 +712,12 @@ async def _set_draft_from_text(
         return False
     await state.set_state(SongForm.confirm)
     await state.set_data(draft)
+    log.info(
+        "Черновик: user=%s тема=%r стихи=%s (жду кнопку «Создать песню»)",
+        user_id,
+        draft.get("topic"),
+        "да" if draft.get("custom_lyrics") else "нет",
+    )
     card = _draft_card(draft)
     if edit_message is not None:
         try:
@@ -1215,7 +1222,13 @@ async def on_free_text(message: Message, state: FSMContext) -> None:
         # Состояние без черновика (например, после рестарта) — сбрасываем и
         # показываем меню, чтобы пользователь прошёл путь заново.
         await state.clear()
-    if _looks_like_smalltalk(raw_text):
+    smalltalk = _looks_like_smalltalk(raw_text)
+    log.info(
+        "Личка: свободный текст (user=%s, %s) -> ответ с меню, генерация не запускается",
+        message.from_user.id,
+        "smalltalk" if smalltalk else "меню",
+    )
+    if smalltalk:
         await _reply_smalltalk(message)
         return
     await _send(
