@@ -396,8 +396,27 @@ def _bot_username() -> str:
     return _BOT_USERNAME or "MelodyCreate_bot"
 
 
-def _ref_link(user_id: int) -> str:
-    return f"https://t.me/{_bot_username()}?start=ref_{int(user_id)}"
+def _ref_link(user_id: int, source: str = "") -> str:
+    """Реф-ссылка; source (например, rd/vk/tg) — метка площадки для /funnel."""
+    payload = f"ref_{int(user_id)}"
+    tag = re.sub(r"[^a-z0-9_-]+", "", (source or "").lower())[:16]
+    if tag:
+        payload += f"_{tag}"
+    return f"https://t.me/{_bot_username()}?start={payload}"
+
+
+def _parse_ref_payload(payload: str) -> tuple[int, str]:
+    """payload /start: ref_<uid>[_<src>] → (uid, src)."""
+    raw = (payload or "").strip()
+    if not raw.startswith("ref_"):
+        return 0, ""
+    parts = raw[4:].split("_", 1)
+    try:
+        inviter_id = int(parts[0])
+    except ValueError:
+        inviter_id = 0
+    source = re.sub(r"[^a-z0-9_-]+", "", parts[1].lower())[:16] if len(parts) > 1 else ""
+    return inviter_id, source
 
 
 def _share_kb(user_id: int, title: str = "") -> InlineKeyboardMarkup:
@@ -768,10 +787,7 @@ async def on_start(message: Message, state: FSMContext) -> None:
     await db.log_event("start", user_id, payload[:40])
     bonus_note = ""
     if payload.startswith("ref_"):
-        try:
-            inviter_id = int(payload[4:])
-        except ValueError:
-            inviter_id = 0
+        inviter_id, source_tag = _parse_ref_payload(payload)
         if (
             inviter_id
             and inviter_id != user_id
@@ -905,6 +921,12 @@ async def on_funnel(message: Message) -> None:
     ]
     if starts and done:
         lines.append(f"🔁 Конверсия старт→трек: {round(done / starts * 100)}%")
+    sources = await db.start_source_counts()
+    if sources:
+        lines.append("")
+        lines.append("📍 Старты по источникам:")
+        for src, n in list(sources.items())[:8]:
+            lines.append(f"• {_esc(src)}: {n}")
     await _send(message.bot, message.chat.id, "\n".join(lines))
 
 

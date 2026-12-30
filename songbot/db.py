@@ -416,6 +416,27 @@ async def funnel_counts() -> dict[str, int]:
     return out
 
 
+async def start_source_counts() -> dict[str, int]:
+    """Старты бота в разрезе метки источника: ref_<uid>_<src> / голый payload / прямо.
+
+    Никаких внешних метрик: источник берётся из deep-link payload, который
+    Telegram кладёт в /start <payload> и который мы пишем в events.meta.
+    """
+    out: dict[str, int] = {}
+    for r in await _fetchall("SELECT meta FROM events WHERE name='start'"):
+        payload = str(r["meta"] or "").strip()
+        if payload.startswith("ref_"):
+            parts = payload[4:].split("_", 1)
+            src = parts[1].strip()[:24] if len(parts) > 1 else ""
+            key = src or "(реф-ссылка)"
+        elif payload:
+            key = payload[:24]
+        else:
+            key = "(напрямую)"
+        out[key] = out.get(key, 0) + 1
+    return dict(sorted(out.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
 async def save_plan(task_id: int, title: str, style: str, lyrics: str) -> None:
     await _conn().execute(
         "UPDATE tasks SET title=?, style=?, lyrics=? WHERE id=?",

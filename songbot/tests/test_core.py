@@ -771,6 +771,12 @@ class BotDiagTests(unittest.TestCase):
         link = songbot_bot._ref_link(42)
         self.assertIn("start=ref_42", link)
         self.assertIn("t.me/", link)
+        tagged = songbot_bot._ref_link(42, source="rd")
+        self.assertIn("start=ref_42_rd", tagged)
+        self.assertEqual(songbot_bot._parse_ref_payload("ref_42_rd"), (42, "rd"))
+        self.assertEqual(songbot_bot._parse_ref_payload("ref_42"), (42, ""))
+        self.assertEqual(songbot_bot._parse_ref_payload("ref_bad_rd"), (0, "rd"))
+        self.assertEqual(songbot_bot._parse_ref_payload("other"), (0, ""))
         kb = songbot_bot._share_kb(42, "Кот")
         buttons = kb.inline_keyboard[0]
         self.assertEqual(len(buttons), 2)
@@ -826,6 +832,20 @@ class CustomLyricsDbTests(unittest.IsolatedAsyncioTestCase):
         row2 = await db.get_task(int(new_id))
         assert row2 is not None
         self.assertEqual(row2["custom_lyrics"], "строка1\nстрока2")
+
+    async def test_start_source_counts_from_events(self) -> None:
+        await db.log_event("start", 1, "ref_10_rd")
+        await db.log_event("start", 2, "ref_10_rd")
+        await db.log_event("start", 3, "ref_10_vk")
+        await db.log_event("start", 4, "ref_10")
+        await db.log_event("start", 5, "")
+        await db.log_event("start", 6, "tgpost")
+        counts = await db.start_source_counts()
+        self.assertEqual(counts["rd"], 2)
+        self.assertEqual(counts["vk"], 1)
+        self.assertEqual(counts["(реф-ссылка)"], 1)
+        self.assertEqual(counts["(напрямую)"], 1)
+        self.assertEqual(counts["tgpost"], 1)
 
     async def test_referral_bonus_and_funnel_events(self) -> None:
         self.assertFalse(await db.register_referral(10, 10))
