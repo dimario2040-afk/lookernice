@@ -4584,13 +4584,51 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
             os.remove(tmp_path)
 
 
+@dp.message(Command("report", "жалоба"))
+async def cmd_report(msg: Message, bot: Bot) -> None:
+    """Жалоба/обращение владельцу бота: /report <текст>."""
+    text = (msg.text or "").partition(" ")[2].strip()
+    if not text:
+        await msg.answer(
+            "Напиши так: <code>/report что случилось</code> — передам владельцу.\n"
+            "Удалить свои данные: /forget · правила: /legal",
+            parse_mode="HTML",
+        )
+        return
+    owners = _owner_ids()
+    if not owners:
+        await msg.answer("Контакт поддержки не настроен. Используй /forget или /legal.")
+        return
+    sender = msg.from_user.username or msg.from_user.first_name or "без ника"
+    delivered = 0
+    for oid in owners:
+        try:
+            await bot.send_message(
+                oid,
+                f"🚨 <b>Обращение от {_esc(str(sender))}</b> (id <code>{msg.from_user.id}</code>):\n\n"
+                f"{_esc(text[:2000])}",
+                parse_mode="HTML",
+            )
+            delivered += 1
+        except Exception:  # noqa: BLE001
+            log.exception("report notify failed for %s", oid)
+    await msg.answer(
+        "✅ Принято, передал владельцу." if delivered else "Не смог доставить обращение. Попробуй позже."
+    )
+
+
 @dp.message()
 async def on_other(msg: Message) -> None:
     # В группах молчим: иначе после выключения privacy-режима бот огрызается
     # на каждое сообщение в чате и его выгоняют.
     if msg.chat.type != "private":
         return
-    await msg.answer("Мне нужно именно <b>фото</b>, не текст. Кидай ебало 👇", parse_mode="HTML")
+    await msg.answer(
+        "Я понимаю только <b>фото</b>: пришли снимок — верну МОГ-балл и вердикт 📸\n\n"
+        "Удалить свои данные: /forget · Правила и согласие: /legal · "
+        "Помощь: /help · Жалоба владельцу: /report текст",
+        parse_mode="HTML",
+    )
 
 
 @dp.callback_query(F.data == "full_roast")

@@ -30,7 +30,7 @@ def _operator() -> str:
 def _contact() -> str:
     return os.environ.get(
         "LEGAL_CONTACT",
-        "Telegram: @lookernice_bot (обращения по данным и удалению)",
+        "Telegram: @lookernice_bot — /report или /forget",
     )
 
 
