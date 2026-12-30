@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from . import db
+from . import i18n
 from .textfmt import fmt
 
 
@@ -36,19 +37,19 @@ async def create_open(chat_id: int, challenger: dict) -> int:
     )
 
 
-async def accept(battle_id: int, user: dict) -> tuple[bool, str]:
+async def accept(battle_id: int, user: dict, lang: str = "ru") -> tuple[bool, str]:
     """Принять вызов кнопкой. Работает и для открытого (0), и для адресного вызова."""
     battle = await db.get_battle(battle_id)
     if not battle or battle["status"] != "pending":
-        return False, "Этот вызов уже закрыт."
+        return False, i18n.t(lang, "battle_closed")
     if battle["challenger_id"] == user["id"]:
-        return False, "Себя нельзя — позови другого 😈"
+        return False, i18n.t(lang, "battle_self")
     opp = battle["opponent_id"] or 0
     if opp and opp != user["id"]:
-        return False, "Вызов уже принят другим."
+        return False, i18n.t(lang, "battle_taken")
     if not opp:
         await db.set_battle_opponent(battle_id, user["id"], user["name"])
-    return True, "Принято ⚔️"
+    return True, i18n.t(lang, "battle_accepted")
 
 
 async def resolve(battle_id: int, opponent_score: float) -> dict:
@@ -119,7 +120,7 @@ async def resolve(battle_id: int, opponent_score: float) -> dict:
     }
 
 
-def view_for(r: dict, user_id: int) -> dict:
+def view_for(r: dict, user_id: int, lang: str = "ru") -> dict:
     """Сводит результат батла к «ты / соперник» — для картинки и подписи.
 
     Нужен, потому что фото может прислать и вызывающий, и принимающий: смотрим
@@ -130,9 +131,11 @@ def view_for(r: dict, user_id: int) -> dict:
     foe = r["opponent_score"] if is_ch else r["challenger_score"]
     you_n = r["challenger_name"] if is_ch else r["opponent_name"]
     foe_n = r["opponent_name"] if is_ch else r["challenger_name"]
+    you_word = i18n.t(lang, "battle_you")
+    foe_word = i18n.t(lang, "battle_foe")
     return {
-        "you_name": (you_n or "ты").split()[0][:14] if you_n else "ты",
-        "foe_name": (foe_n or "соперник").split()[0][:14] if foe_n else "соперник",
+        "you_name": (you_n or you_word).split()[0][:14] if you_n else you_word,
+        "foe_name": (foe_n or foe_word).split()[0][:14] if foe_n else foe_word,
         "you_score": float(you or 0.0),
         "foe_score": float(foe or 0.0),
         "draw": r["winner_id"] is None,
@@ -140,7 +143,7 @@ def view_for(r: dict, user_id: int) -> dict:
     }
 
 
-def result_text(r: dict) -> str:
+def result_text(r: dict, lang: str = "ru") -> str:
     """Табло результата батла: два балла, разрыв, победитель и что дальше."""
     from html import escape
 
@@ -153,13 +156,13 @@ def result_text(r: dict) -> str:
     margin = abs(cs - os_)
 
     if r["winner_id"] is None:
-        verdict = f"🤝 <b>НИЧЬЯ</b> — оба на {fmt(cs)}. Скучно, но честно."
+        verdict = i18n.t(lang, "battle_draw", score=fmt(cs))
         first, second = f"{c} — {fmt(cs)}", f"{o} — {fmt(os_)}"
     elif r["winner_id"] == r["challenger_id"]:
-        verdict = f"👑 <b>ПОБЕДА: {c}</b> · разрыв {fmt(margin)}"
+        verdict = i18n.t(lang, "battle_win", name=c, margin=fmt(margin))
         first, second = f"🥇 {c} — <b>{fmt(cs)}</b>", f"🥈 {o} — {fmt(os_)}"
     else:
-        verdict = f"👑 <b>ПОБЕДА: {o}</b> · разрыв {fmt(margin)}"
+        verdict = i18n.t(lang, "battle_win", name=o, margin=fmt(margin))
         first, second = f"🥇 {o} — <b>{fmt(os_)}</b>", f"🥈 {c} — {fmt(cs)}"
 
     boost_block = ""
@@ -169,24 +172,24 @@ def result_text(r: dict) -> str:
         from . import artifacts as mog_art
 
         blines = [
-            mog_art.result_line(r["challenger_name"], c_comp),
-            mog_art.result_line(r["opponent_name"], o_comp),
+            mog_art.result_line(r["challenger_name"], c_comp, lang),
+            mog_art.result_line(r["opponent_name"], o_comp, lang),
         ]
         blines = [b for b in blines if b]
         if blines:
             boost_block = "\n".join(blines) + "\n\n"
 
     return (
-        f"🏒 <b>МОГ-БАТТЛ #{r['battle_id']}</b> · итог\n\n"
-        f"{first}\n{second}\n\n"
-        f"{boost_block}"
-        f"{verdict}\n\n"
-        "Хочешь отыграться — жми «🔁 Реванш» под этим сообщением.\n"
-        "<i>MOG — игра. Баллы случайны, не оценка внешности.</i>"
+        i18n.t(lang, "battle_result_title", id=r["battle_id"]) + "\n\n"
+        + f"{first}\n{second}\n\n"
+        + f"{boost_block}"
+        + f"{verdict}\n\n"
+        + i18n.t(lang, "battle_tail") + "\n"
+        + i18n.t(lang, "battle_note")
     )
 
 
-def rematch_keyboard(r: dict):
+def rematch_keyboard(r: dict, lang: str = "ru"):
     """Кнопка реванша под результатом батла (ленивый импорт aiogram)."""
     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -194,10 +197,9 @@ def rematch_keyboard(r: dict):
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="🔁 Реванш!",
+                    text=i18n.t(lang, "battle_btn_rematch"),
                     callback_data=f"rematch:{r['battle_id']}",
                 )
             ]
         ]
     )
-

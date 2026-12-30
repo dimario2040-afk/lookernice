@@ -12,6 +12,7 @@ from __future__ import annotations
 import secrets
 
 from . import config
+from . import i18n
 from .textfmt import fmt
 from . import db
 
@@ -89,71 +90,91 @@ def _mention(user_id: int, name: str) -> str:
     return f'<a href="tg://user?id={user_id}">{safe}</a>'
 
 
-def invite_text(duel: dict, bot_username: str) -> tuple[str, str]:
+def invite_text(duel: dict, bot_username: str, lang: str = "ru") -> tuple[str, str]:
     """Текст приглашения для пересылки. Возвращает (текст, ссылка)."""
     link = f"https://t.me/{bot_username}?start=duel_{duel['code']}"
     hours = config.DUEL_LINK_TTL_HOURS
     text = (
-        f'⚔️ <b>{_mention(duel["challenger_id"], duel["challenger_name"])}</b> вызывает тебя на дуэль!\n\n'
-        f"Его МОГ: <b>{fmt(duel['challenger_score'])}</b>\n\n"
-        "Жми ссылку — попадёшь в бота, примешь вызов и кинешь своё фото. "
-        "Кто выше по МОГ — тот и победил.\n"
-        "В конце оба получат карточку с табло: два балла, победитель, разрыв.\n\n"
-        f"{link}\n\n"
-        f'<i>Вызов живёт {hours} ч. Не явишься — он сгорит.</i>'
+        i18n.t(
+            lang,
+            "duel_invite_head",
+            challenger=_mention(duel["challenger_id"], duel["challenger_name"]),
+        )
+        + "\n\n"
+        + i18n.t(lang, "duel_his_mog", score=fmt(duel["challenger_score"]))
+        + "\n\n"
+        + i18n.t(lang, "duel_invite_body")
+        + "\n\n"
+        + f"{link}\n\n"
+        + i18n.t(lang, "duel_invite_ttl", hours=hours)
     )
     return text, link
 
 
-def accepted_text(duel: dict) -> str:
+def accepted_text(duel: dict, lang: str = "ru") -> str:
     return (
-        f'⚔️ Ты принял вызов от {_mention(duel["challenger_id"], duel["challenger_name"])}.\n'
-        f'Его МОГ: <b>{fmt(duel["challenger_score"])}</b>\n\n'
-        "📸 <b>Что кидать:</b> ответь <b>на это сообщение</b> своим фото — "
-        "или просто пришли фото, я жду именно от тебя.\n"
-        "🎁 <b>Что получишь:</b> карточку с твоим МОГ и табло боя на картинке — "
-        "оба балла, кто победил и с каким разрывом."
+        i18n.t(
+            lang,
+            "duel_accepted_head",
+            challenger=_mention(duel["challenger_id"], duel["challenger_name"]),
+        )
+        + "\n"
+        + i18n.t(lang, "duel_his_mog", score=fmt(duel["challenger_score"]))
+        + "\n\n"
+        + i18n.t(lang, "duel_accepted_body")
     )
 
 
-def result_text(r: dict) -> str:
+def result_text(r: dict, lang: str = "ru") -> str:
     """Табло боя + поздравление победителя. Одинаково для обоих."""
     c = _mention(r["challenger_id"], r["challenger_name"])
     o = _mention(r["opponent_id"], r["opponent_name"])
     cs, os_ = r["challenger_score"], r["opponent_score"]
     if r["winner_id"] is None:
-        verdict = "🤝 <b>НИЧЬЯ</b> — оба на месте. Так себе мог."
+        verdict = i18n.t(lang, "duel_draw")
     elif r["winner_id"] == r["challenger_id"]:
-        verdict = f"👑 <b>ПОБЕДА: {c}</b>"
+        verdict = i18n.t(lang, "duel_win", name=c)
     else:
-        verdict = f"👑 <b>ПОБЕДА: {o}</b>"
+        verdict = i18n.t(lang, "duel_win", name=o)
     return (
-        f"⚔️ <b>ДУЭЛЬ ЗАВЕРШЕНА</b>\n"
+        i18n.t(lang, "duel_result_title") + "\n"
         f"┌───────── ⚔️ ─────────┐\n"
         f"│  {fmt(cs)}  │  {fmt(os_)}  │\n"
         f"└────────────────────────┘\n"
-        f"{c} — вызывающий · {o} — принимавший\n\n"
-        f"{verdict}\n\n"
-        '<i>MOG — игра. Баллы случайны, не оценка внешности.</i>'
+        + i18n.t(lang, "duel_result_roles", c=c, o=o)
+        + "\n\n"
+        + verdict
+        + "\n\n"
+        + i18n.t(lang, "battle_note")
     )
 
 
-def opponent_joined_text(duel: dict) -> str:
+def opponent_joined_text(duel: dict, lang: str = "ru") -> str:
     """Уведомление ВЫЗЫВАЮЩЕМУ, что соперник принял и ждёт фото."""
     return (
-        f'⚔️ <b>{_mention(duel["opponent_id"], duel["opponent_name"])}</b> '
-        "принял твой вызов и кидает фото 👀\n\n"
-        "Тебе присылать ничего не нужно — твой балл "
-        f'<b>{fmt(duel["challenger_score"])}</b> уже в игре.\n'
-        "Как придёт его фото — выдам табло обоим."
+        i18n.t(
+            lang,
+            "duel_opponent_joined_head",
+            opponent=_mention(duel["opponent_id"], duel["opponent_name"]),
+        )
+        + "\n\n"
+        + i18n.t(
+            lang,
+            "duel_opponent_joined_body",
+            score=fmt(duel["challenger_score"]),
+        )
     )
 
 
-def expired_text(duel: dict) -> str:
+def expired_text(duel: dict, lang: str = "ru") -> str:
     """Уведомление ВЫЗЫВАЮЩЕМУ, что никто не пришёл."""
     return (
-        f"⌛ <b>Соперник слился.</b>\n\n"
-        f'Вызов на {fmt(duel["challenger_score"])} провисел '
-        f'{config.DUEL_LINK_TTL_HOURS} ч без ответа.\n'
-        "Ссылка больше не работает. Хочешь ещё — создай новый вызов ⚔️"
+        i18n.t(lang, "duel_expired_head")
+        + "\n\n"
+        + i18n.t(
+            lang,
+            "duel_expired_body",
+            score=fmt(duel["challenger_score"]),
+            hours=config.DUEL_LINK_TTL_HOURS,
+        )
     )

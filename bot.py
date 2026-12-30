@@ -273,22 +273,24 @@ def format_metrics(m: dict) -> str:
     return "; ".join(lines) if lines else "метрики не посчитались"
 
 
-def format_metrics_ui(m: dict) -> str:
+def format_metrics_ui(m: dict, lang: str = "ru") -> str:
     """Компактные тех-замеры для кнопки (≈×2 короче полной строки), с комментами."""
+    from game import i18n as mog_i18n
+
     if m.get("error") == "biometry_unavailable":
-        return "биометрия недоступна (лайт-режим хостинга)"
+        return mog_i18n.t(lang, "metrics_unavailable")
     if not m.get("face_found"):
-        return "лицо не найдено"
+        return mog_i18n.t(lang, "metrics_no_face")
     rows = []
     if m.get("fWHR") is not None:
-        rows.append(f"fWHR <b>{m['fWHR']}</b> · норм 1.8–2.0")
+        rows.append(mog_i18n.t(lang, "metrics_ui_fwhr", v=m["fWHR"]))
     if m.get("jaw_to_zygo") is not None:
-        rows.append(f"челюсть/скулы <b>{m['jaw_to_zygo']}</b> · ≥0.9")
+        rows.append(mog_i18n.t(lang, "metrics_ui_jaw", v=m["jaw_to_zygo"]))
     if m.get("canthal_tilt_avg") is not None:
-        rows.append(f"кантальн. <b>{m['canthal_tilt_avg']}°</b> · +hunter/−prey")
+        rows.append(mog_i18n.t(lang, "metrics_ui_canthal", v=m["canthal_tilt_avg"]))
     if m.get("asymmetry_pct") is not None:
-        rows.append(f"асимметрия <b>{m['asymmetry_pct']}%</b> · меньше=лучше")
-    return "\n".join(rows) if rows else "метрики не посчитались"
+        rows.append(mog_i18n.t(lang, "metrics_ui_asym", v=m["asymmetry_pct"]))
+    return "\n".join(rows) if rows else mog_i18n.t(lang, "metrics_no_calc")
 
 # ---------------------------------------------------------------- промпт
 SYSTEM_PROMPT = """Ты — эксперт по эстетической медицине и мужской привлекательности:
@@ -519,25 +521,22 @@ def _take_face_flag(text: str) -> tuple[str, bool | None]:
     return rest, face
 
 
-def _finish_roast(text: str, finish: str = "") -> str:
+def _finish_roast(text: str, finish: str = "", lang: str = "ru") -> str:
     """Санитайзер + детектор пустого ответа. Общий для всех слоёв разбора."""
+    from game import i18n as mog_i18n
+
     text = _sanitize_roast(text)
     log.info("roast: finish=%s chars=%d", finish, len(text))
     # если после чистки ничего осмысленного не осталось — fallback
     if len(text) < 25:
-        return (
-            f"⚠️ Нейронка сегодня стесняется (finish_reason={finish or 'unknown'}). "
-            "Попробуй другое фото: прямой ракурс, дневной свет, без очков."
-        )
+        return mog_i18n.t(lang, "roast_fail", finish=finish or "unknown")
     return text
 
-
-def _extract_roast(resp, fallback_hint: str = "") -> str:
+def _extract_roast(resp, fallback_hint: str = "", lang: str = "ru") -> str:
     """Достаёт текст из ответа VLM и прогоняет через санитайзер + детектор мусора."""
     text, finish = _extract_text(resp)
     text, _face = _take_face_flag(text)
-    return _finish_roast(text, finish)
-
+    return _finish_roast(text, finish, lang)
 
 def _vision_chat(messages: list, *, max_tokens: int, temperature: float = 0.9):
     """ВОДОПАД: перебирает провайдеров по приоритету, пока кто-нибудь не ответит.
@@ -622,16 +621,14 @@ def _vision_chat(messages: list, *, max_tokens: int, temperature: float = 0.9):
     raise RuntimeError("нет доступной VLM-модели")
 
 
-def _friendly_error(exc: Exception) -> str:
-    """Человеческое сообщение вместо сырого 429/1305."""
+def _friendly_error(exc: Exception, lang: str = "ru") -> str:
+    """Человеческое сообщение вместо сырого 429/1305 (RU/EN/ZH)."""
+    from game import i18n as mog_i18n
+
     s = str(exc)
     if "MODEL_BUSY" in s or "429" in s or "1305" in s:
-        return (
-            "🧠 Нейронка сейчас перегружена (бесплатная модель). "
-            "Кинь фото через минуту — вернётся. Скан «Слабые места» работает всегда."
-        )
+        return mog_i18n.t(lang, "err_busy")
     return f"💥 {PUBLIC_ERROR}"
-
 
 # Провайдер-агностик: любой OpenAI-совместимый endpoint с vision-моделью.
 # Дефолт — Zhipu (z.ai, регистрация по email, бесплатный glm-4.6v-flash).
@@ -661,7 +658,7 @@ def analyze_with_vlm(photo_bytes: bytes, metrics_text: str, lang: str = "ru") ->
     # 4096: reasoning-модели (GLM-4.6v) тратят токены на размышления,
     # при 2048 ответ обрывался на полуслове (finish_reason=length).
     resp = _vision_chat(messages, max_tokens=4096)
-    return _extract_roast(resp)
+    return _extract_roast(resp, lang=lang)
 
 
 # ---------------------------------------------------------------- простой слой
@@ -783,7 +780,7 @@ def analyze_simple(
     if face is False:
         log.info("no face on photo -> not scoring")
         return "", False
-    return _finish_roast(content, finish), face
+    return _finish_roast(content, finish, lang), face
 
 
 # Контекст для кнопок: user_id -> (photo_bytes, metrics_text, metrics_dict).
@@ -1086,37 +1083,19 @@ async def on_lang(cb: CallbackQuery) -> None:
         pass
 
 @dp.message(Command("mog"))
-def _photo_cta(*, addressed: bool = True) -> str:
-    """Единая инструкция для всех вызовов: что кидать, куда и что получишь.
+def _photo_cta(*, addressed: bool = True, lang: str = "ru") -> str:
+    """Единая инструкция для всех вызовов: что кидать, куда и что получишь (RU/EN/ZH)."""
+    from game import i18n as mog_i18n
 
-    Открытый вызов нельзя закрыть фото, пока бот не знает, что ты в игре, —
-    поэтому там сначала кнопка (фото тоже работает, если вызов ровно один).
-    """
-    if addressed:
-        how = (
-            "ответь <b>на это сообщение</b> своим фото: «Ответить» → скрепка → «Фото». "
-            "Можно и просто в чат, но если на обычное фото тишина — значит бот видит "
-            "только ответы, тогда отвечай на моё сообщение"
-        )
-    else:
-        how = (
-            "жми «⚔️ Принять» и сразу пришли фото — либо кинь фото в чат: "
-            "если открытый вызов ровно один, я запишу тебя в него сам"
-        )
-    return (
-        f"📸 <b>Что кидать:</b> {how}.\n"
-        "🎁 <b>Что получишь:</b> карточку с твоим МОГ <b>и табло боя на самой "
-        "картинке</b> — оба балла, кто победил и с каким разрывом.\n"
-        "🎯 В зачёт идёт лучший МОГ из твоих фото."
-    )
-
+    return mog_i18n.t(lang, "cta_addr" if addressed else "cta_open")
 
 async def cmd_mog(msg: Message) -> None:
     """Вызов на мог-батл: ответь+ /mog (адресно) или /mog без ответа (открытый вызов)."""
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(msg.from_user)
     if msg.chat.type == "private":
-        await msg.answer(
-            "⚔️ Баттлы — для группового чата. Добавь меня в группу и вызови /mog"
-        )
+        await msg.answer(mog_i18n.t(lang, "battle_private"))
         return
     from game import battles as mog_battles
     from game import db as mog_db
@@ -1151,29 +1130,28 @@ async def cmd_mog(msg: Message) -> None:
     trial = await mog_db.get_battle(battle_id)
     c_score = float((trial or {}).get("challenger_score") or 0.0)
     if opponent is None:
-        text = (
-            f"⚔️ <b>{_esc(challenger['name'])}</b> бросает открытый вызов!\n"
-            f"Его МОГ: <b>{_fmt(c_score)}</b>\n\n"
-            + _photo_cta(addressed=False)
+        text = mog_i18n.t(
+            lang,
+            "battle_open_head",
+            name=_esc(challenger["name"]),
+            score=_fmt(c_score),
+            cta=_photo_cta(addressed=False, lang=lang),
         )
-        kb = _duel_keyboard(battle_id, open_challenge=True)
+        kb = _duel_keyboard(battle_id, open_challenge=True, lang=lang)
     else:
-        text = (
-            f"⚔️ <b>{_esc(challenger['name'])}</b> вызывает <b>{_esc(opponent['name'])}</b> "
-            "на МОГ-БАТТЛ!\n"
-            f"Счёт вызывающего: <b>{_fmt(c_score)}</b>\n\n"
-            f"👉 <b>{_esc(opponent['name'])}</b>, твой ход:\n"
-            + _photo_cta(addressed=True)
+        text = mog_i18n.t(
+            lang,
+            "battle_addr_head",
+            c=_esc(challenger["name"]),
+            o=_esc(opponent["name"]),
+            score=_fmt(c_score),
+            cta=_photo_cta(addressed=True, lang=lang),
         )
-        kb = _duel_keyboard(battle_id, open_challenge=False)
+        kb = _duel_keyboard(battle_id, open_challenge=False, lang=lang)
 
     if trial and not trial["challenger_score"]:
-        text += (
-            "\n\n⚠️ У вызывающего ещё нет своего ролла — счёт 0.0000. "
-            "Пусть сначала кинет фото в чат, иначе бой бессмысленный."
-        )
+        text += mog_i18n.t(lang, "battle_no_roll_warn")
     await msg.reply(text, reply_markup=kb, parse_mode="HTML")
-
 
 def _card_keyboard(
     credits: dict[str, int] | None = None, user_id: int = 0, lang: str = "ru"
@@ -1229,17 +1207,21 @@ async def _card_keyboard_for(user_id: int) -> InlineKeyboardMarkup:
     lang = await _lang_for(user_id)
     return _card_keyboard(credits, user_id, lang)
 
-def _duel_keyboard(battle_id: int, *, open_challenge: bool):
+def _duel_keyboard(battle_id: int, *, open_challenge: bool, lang: str = "ru"):
     """Кнопка принятия вызова (чат). Для адресного — плюс мини-апп, если есть URL."""
+    from game import i18n as mog_i18n
+
     rows = [
         [
             InlineKeyboardButton(
-                text="⚔️ Принять вызов", callback_data=f"duel_accept:{battle_id}"
+                text=mog_i18n.t(lang, "battle_btn_accept"),
+                callback_data=f"duel_accept:{battle_id}",
             )
         ],
         [
             InlineKeyboardButton(
-                text="🎒 Артефакты", callback_data=f"art_shop:{battle_id}"
+                text=mog_i18n.t(lang, "art_btn_shop"),
+                callback_data=f"art_shop:{battle_id}",
             )
         ],
     ]
@@ -1247,13 +1229,12 @@ def _duel_keyboard(battle_id: int, *, open_challenge: bool):
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="Принять в приложении",
+                    text=mog_i18n.t(lang, "battle_btn_accept_app"),
                     web_app=WebAppInfo(url=f"{PUBLIC_BASE_URL}/app?battle={battle_id}"),
                 )
             ]
         )
     return InlineKeyboardMarkup(inline_keyboard=rows)
-
 
 @dp.callback_query(F.data.startswith("duel_accept:"))
 async def on_duel_accept(cb: CallbackQuery) -> None:
@@ -1261,16 +1242,18 @@ async def on_duel_accept(cb: CallbackQuery) -> None:
     battle_id = int(cb.data.split(":", 1)[1])
     from game import battles as mog_battles
     from game import db as mog_db
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(cb.from_user)
     await mog_db.get_or_create_user(
         cb.from_user.id, cb.from_user.full_name, cb.from_user.username or ""
     )
     user = {"id": cb.from_user.id, "name": cb.from_user.full_name}
-    ok, reason = await mog_battles.accept(battle_id, user)
+    ok, reason = await mog_battles.accept(battle_id, user, lang)
     if not ok:
         await cb.answer(reason, show_alert=True)
         return
-    await cb.answer("Принято ⚔️")
+    await cb.answer(mog_i18n.t(lang, "battle_accepted"))
     try:
         await cb.message.edit_reply_markup(reply_markup=None)
     except Exception:  # noqa: BLE001 — сообщение старое/неизменно
@@ -1278,17 +1261,24 @@ async def on_duel_accept(cb: CallbackQuery) -> None:
     battle = await mog_db.get_battle(battle_id)
     their = float((battle or {}).get("challenger_score") or 0.0)
     await cb.message.answer(
-        f"⚔️ <b>{_esc(user['name'])}</b> принял вызов.\n"
-        f"Балл соперника: <b>{_fmt(their)}</b>\n\n" + _photo_cta(addressed=True),
+        mog_i18n.t(
+            lang,
+            "battle_accepted_msg",
+            name=_esc(user["name"]),
+            score=_fmt(their),
+            cta=_photo_cta(addressed=True, lang=lang),
+        ),
         parse_mode="HTML",
     )
-
 
 @dp.callback_query(F.data == "duel_new")
 async def on_duel_new(cb: CallbackQuery) -> None:
     """Кнопка «Вызвать на баттл» под карточкой → открытый вызов в этом чате."""
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(cb.from_user)
     if cb.message.chat.type == "private":
-        await cb.answer("Баттлы — в групповом чате 👥", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "battle_group_only"), show_alert=True)
         return
     from game import battles as mog_battles
     from game import db as mog_db
@@ -1303,13 +1293,18 @@ async def on_duel_new(cb: CallbackQuery) -> None:
         log.exception("battle create failed")
         await cb.answer(PUBLIC_ERROR, show_alert=True)
         return
-    await cb.answer("Вызов брошен ⚔️")
+    await cb.answer(mog_i18n.t(lang, "battle_open_sent"))
     battle = await mog_db.get_battle(battle_id)
     their = float((battle or {}).get("challenger_score") or 0.0)
     await cb.message.answer(
-        f"⚔️ <b>{_esc(challenger['name'])}</b> бросает открытый вызов!\n"
-        f"Его МОГ: <b>{_fmt(their)}</b>\n\n" + _photo_cta(addressed=False),
-        reply_markup=_duel_keyboard(battle_id, open_challenge=True),
+        mog_i18n.t(
+            lang,
+            "battle_open_head",
+            name=_esc(challenger["name"]),
+            score=_fmt(their),
+            cta=_photo_cta(addressed=False, lang=lang),
+        ),
+        reply_markup=_duel_keyboard(battle_id, open_challenge=True, lang=lang),
         parse_mode="HTML",
     )
 
@@ -1346,11 +1341,13 @@ async def on_duel_link(cb: CallbackQuery, bot: Bot) -> None:
     """«⚔️ Сразиться (ссылка)» под карточкой → вызов, который пересылают другу."""
     from game import db as mog_db
     from game import duel_link as mog_duel
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(cb.from_user)
     uid = cb.from_user.id
     score = await _current_score(uid)
     if score <= 0:
-        await cb.answer("Сначала кинь фото — нужен твой МОГ, чтобы вызвать 🔥", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "duel_need_mog"), show_alert=True)
         return
     await mog_db.get_or_create_user(uid, cb.from_user.full_name, cb.from_user.username or "")
     try:
@@ -1359,65 +1356,69 @@ async def on_duel_link(cb: CallbackQuery, bot: Bot) -> None:
         log.exception("duel link create failed")
         await cb.answer(PUBLIC_ERROR, show_alert=True)
         return
-    text, _link = mog_duel.invite_text(duel, await _bot_username(bot))
-    await cb.answer("Вызов готов ⚔️", show_alert=True)
+    text, _link = mog_duel.invite_text(duel, await _bot_username(bot), lang)
+    await cb.answer(mog_i18n.t(lang, "duel_ready"), show_alert=True)
     await cb.message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
-
 
 @dp.callback_query(F.data.startswith("duel_link_accept:"))
 async def on_duel_link_accept(cb: CallbackQuery) -> None:
     """Соперник принимает вызов из линка."""
     from game import db as mog_db
     from game import duel_link as mog_duel
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(cb.from_user)
     code = cb.data.split(":", 1)[1]
     ok, reason = await mog_duel.accept(code, {"id": cb.from_user.id, "name": cb.from_user.full_name})
     if not ok:
-        pretty = {
-            "not_found": "Вызов не найден или уже сгорел ⌛",
-            "expired": "Вызов истёк ⌛",
-            "closed": "Этот вызов уже принят другим ⚔️",
-            "self": "Себя нельзя 😈",
-        }.get(reason, "Не вышло")
+        reason_key = {
+            "not_found": "duel_err_not_found",
+            "expired": "duel_err_expired",
+            "closed": "duel_err_closed",
+            "self": "duel_err_self",
+        }.get(reason)
+        pretty = (
+            mog_i18n.t(lang, reason_key) if reason_key else mog_i18n.t(lang, "duel_err_fail")
+        )
         await cb.answer(pretty, show_alert=True)
         return
     duel = await mog_db.get_duel_link(code)
-    await cb.answer("Вызов принят ⚔️")
+    await cb.answer(mog_i18n.t(lang, "duel_accepted_alert"))
     if not duel:
         return
     await cb.message.answer(
-        mog_duel.accepted_text(duel), parse_mode="HTML", disable_web_page_preview=True
+        mog_duel.accepted_text(duel, lang), parse_mode="HTML", disable_web_page_preview=True
     )
     # Вызывающий мог быть в другом чате — пишем ему в личку.
     try:
+        c_lang = await _lang_for(int(duel["challenger_id"]))
         await cb.bot.send_message(
-            int(duel["challenger_id"]), mog_duel.opponent_joined_text(duel), parse_mode="HTML"
+            int(duel["challenger_id"]),
+            mog_duel.opponent_joined_text(duel, c_lang),
+            parse_mode="HTML",
         )
     except Exception:  # noqa: BLE001 — мог заблокировать бота
         log.warning("не смог уведомить вызывающего о приёме вызова", exc_info=True)
-
 
 async def _start_duel_invite(msg: Message, bot: Bot, code: str) -> None:
     """/start duel_<код> — соперник открыл ссылку: показываем вызов и кнопку."""
     from game import db as mog_db
     from game import duel_link as mog_duel
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(msg.from_user)
     duel = await mog_db.get_duel_link(code)
     if not duel or duel["status"] != "open":
-        await msg.answer(
-            "⌛ Этот вызов не найден или уже сгорел.\n\n"
-            "Попроси вызывающего сделать новый ⚔️",
-            parse_mode="HTML",
-        )
+        await msg.answer(mog_i18n.t(lang, "duel_gone"), parse_mode="HTML")
         return
     if duel["challenger_id"] == msg.from_user.id:
-        await msg.answer("Это твой собственный вызов 😏 Перешли его кому-нибудь другому.")
+        await msg.answer(mog_i18n.t(lang, "duel_own"))
         return
-    text, _link = mog_duel.invite_text(duel, await _bot_username(bot))
+    text, _link = mog_duel.invite_text(duel, await _bot_username(bot), lang)
     rows = [
         [
             InlineKeyboardButton(
-                text="✅ Принять вызов", callback_data=f"duel_link_accept:{code}"
+                text=mog_i18n.t(lang, "duel_accept_btn"), callback_data=f"duel_link_accept:{code}"
             )
         ]
     ]
@@ -1429,7 +1430,6 @@ async def _start_duel_invite(msg: Message, bot: Bot, code: str) -> None:
         disable_web_page_preview=True,
     )
 
-
 async def _duel_sweep(bot: Bot) -> None:
     """Раз в час гасит просроченные вызовы и пишет вызывающим «соперник слился»."""
     from game import db as mog_db
@@ -1440,9 +1440,10 @@ async def _duel_sweep(bot: Bot) -> None:
         try:
             for duel in await mog_db.expire_duel_links():
                 try:
+                    c_lang = await _lang_for(int(duel["challenger_id"]))
                     await bot.send_message(
                         int(duel["challenger_id"]),
-                        mog_duel.expired_text(duel),
+                        mog_duel.expired_text(duel, c_lang),
                         parse_mode="HTML",
                     )
                 except Exception:  # noqa: BLE001
@@ -1451,12 +1452,14 @@ async def _duel_sweep(bot: Bot) -> None:
             log.exception("duel sweep failed")
         await asyncio.sleep(3600)
 
-
 @dp.callback_query(F.data == "arena_quick")
 async def on_arena_quick(cb: CallbackQuery) -> None:
     """Кнопка «Общий баттл» под карточкой → открыть/войти в чатовую МОГ-АРЕНУ."""
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(cb.from_user)
     if cb.message.chat.type == "private":
-        await cb.answer("Баттлы — в групповом чате 👥", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "battle_group_only"), show_alert=True)
         return
     from game import arena as mog_arena
     from game import db as mog_db
@@ -1469,9 +1472,9 @@ async def on_arena_quick(cb: CallbackQuery) -> None:
         arena, created = await mog_arena.create(cb.message.chat.id, host)
         plist = await mog_arena.players(arena["id"])
         if any(p["user_id"] == host["id"] for p in plist):
-            ok, reason, code = True, "Ты уже в деле ⚔️", "already"
+            ok, reason, code = True, mog_i18n.t(lang, "arena_already"), "already"
         else:
-            ok, reason, code = await mog_arena.join(arena["id"], host)
+            ok, reason, code = await mog_arena.join(arena["id"], host, lang)
     except Exception:  # noqa: BLE001
         log.exception("arena quick failed")
         await cb.answer(PUBLIC_ERROR, show_alert=True)
@@ -1481,37 +1484,40 @@ async def on_arena_quick(cb: CallbackQuery) -> None:
         if code == "no_roll":
             _pending_arena[(cb.message.chat.id, cb.from_user.id)] = time.time()
         return
-    await cb.answer("Общий баттл! 🔥" if created else "Ты в арене ⚔️")
+    await cb.answer(mog_i18n.t(lang, "arena_quick_created" if created else "arena_in"))
     plist = await mog_arena.players(arena["id"])
     sent = await cb.message.answer(
-        mog_arena.lobby_text(arena, plist),
-        reply_markup=mog_arena.lobby_keyboard(arena, plist),
+        mog_arena.lobby_text(arena, plist, lang),
+        reply_markup=mog_arena.lobby_keyboard(arena, plist, lang),
         parse_mode="HTML",
     )
     _remember_lobby(arena["id"], sent)
-
 
 # ───────────────────────── АРТЕФАКТЫ (магазин боя) ─────────────────────────
 async def _art_battle_guard(cb: CallbackQuery, battle_id: int):
     """Общая проверка: бой открыт и cb-юзер — его участник. Вернёт battle или None."""
     from game import db as mog_db
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(cb.from_user)
     battle = await mog_db.get_battle(battle_id)
     if not battle or battle["status"] != "pending":
-        await cb.answer("Бой уже закрыт — артефакты ни к чему 😈", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "art_guard_closed"), show_alert=True)
         return None
     if cb.from_user.id not in (battle["challenger_id"], battle["opponent_id"]):
-        await cb.answer("Это не твой бой 👀", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "art_guard_not_yours"), show_alert=True)
         return None
     return battle
 
 
-async def _art_shop_view(cb: CallbackQuery, battle_id: int, mine: list[str], theirs: list[str]) -> None:
+async def _art_shop_view(
+    cb: CallbackQuery, battle_id: int, mine: list[str], theirs: list[str], lang: str = "ru"
+) -> None:
     from game import artifacts as mog_art
 
     await cb.message.answer(
-        mog_art.shop_text(battle_id, mine, theirs),
-        reply_markup=mog_art.shop_keyboard(battle_id, mine),
+        mog_art.shop_text(battle_id, mine, theirs, lang),
+        reply_markup=mog_art.shop_keyboard(battle_id, mine, lang),
         parse_mode="HTML",
     )
 
@@ -1521,6 +1527,7 @@ async def on_art_shop(cb: CallbackQuery) -> None:
     """🎒 Магазин артефактов текущего боя."""
     from game import db as mog_db
 
+    lang = await _lang_for(cb.from_user)
     battle_id = int(cb.data.split(":", 1)[1])
     battle = await _art_battle_guard(cb, battle_id)
     if battle is None:
@@ -1530,25 +1537,27 @@ async def on_art_shop(cb: CallbackQuery) -> None:
     opp_id = battle["opponent_id"] if uid == battle["challenger_id"] else battle["challenger_id"]
     theirs = await mog_db.battle_artifacts(battle_id, opp_id) if opp_id else []
     await cb.answer()
-    await _art_shop_view(cb, battle_id, mine, theirs)
+    await _art_shop_view(cb, battle_id, mine, theirs, lang)
 
 
 @dp.callback_query(F.data.startswith("art_buy:"))
 async def on_art_buy(cb: CallbackQuery, bot: Bot) -> None:
     """Покупка артефакта за Stars (счёт в чат)."""
     from game import artifacts as mog_art
+    from game import i18n as mog_i18n
     from game import payments
 
+    lang = await _lang_for(cb.from_user)
     _, bid_s, item = (cb.data or "").split(":", 2)
     if item not in mog_art.ARTIFACTS:
-        await cb.answer("Такого артефакта нет.", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "art_not_found"), show_alert=True)
         return
     battle_id = int(bid_s)
     if await _art_battle_guard(cb, battle_id) is None:
         return
     try:
         await payments.send_artifact_invoice(bot, cb.message.chat.id, cb.from_user.id, battle_id, item)
-        await cb.answer("Счёт отправлен ⭐")
+        await cb.answer(mog_i18n.t(lang, "cards_sent"))
     except Exception:  # noqa: BLE001
         log.exception("artifact invoice failed")
         await cb.answer(PUBLIC_ERROR, show_alert=True)
@@ -1559,28 +1568,35 @@ async def on_art_free(cb: CallbackQuery) -> None:
     """🎁 Бесплатный артефакт раз в день (ролл на удачу, без «Анти-сглаза»)."""
     from game import artifacts as mog_art
     from game import db as mog_db
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(cb.from_user)
     battle_id = int(cb.data.split(":", 1)[1])
     battle = await _art_battle_guard(cb, battle_id)
     if battle is None:
         return
     if not await mog_db.claim_free_artifact(cb.from_user.id):
-        await cb.answer("Бесплатный уже брал сегодня — завтра 😉", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "art_free_used"), show_alert=True)
         return
     item = random.choice(("lift", "light", "osteo"))
     await mog_db.add_battle_artifact(battle_id, cb.from_user.id, item, paid=False)
     a = mog_art.ARTIFACTS[item]
-    await cb.answer("Подарок! 🎁")
+    await cb.answer(mog_i18n.t(lang, "art_gift_free"))
     uid = cb.from_user.id
     mine = await mog_db.battle_artifacts(battle_id, uid)
     opp_id = battle["opponent_id"] if uid == battle["challenger_id"] else battle["challenger_id"]
     theirs = await mog_db.battle_artifacts(battle_id, opp_id) if opp_id else []
     await cb.message.answer(
-        f"🎁 <b>Бесплатный артефакт:</b> {a['emoji']} {a['name']} — {a['desc']}",
+        mog_i18n.t(
+            lang,
+            "art_free_msg",
+            emoji=a["emoji"],
+            name=mog_art.item_name(item, lang),
+            desc=mog_art.item_desc(item, lang),
+        ),
         parse_mode="HTML",
     )
-    await _art_shop_view(cb, battle_id, mine, theirs)
-
+    await _art_shop_view(cb, battle_id, mine, theirs, lang)
 
 # ───────────────────────── РЕВАНШ ─────────────────────────
 @dp.callback_query(F.data.startswith("rematch:"))
@@ -1588,14 +1604,16 @@ async def on_rematch(cb: CallbackQuery) -> None:
     """🔁 Реванш: проигравший снова вызывает победителя на новый батл."""
     from game import battles as mog_battles
     from game import db as mog_db
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(cb.from_user)
     battle_id = int((cb.data.split(":", 1)[1]).split(":", 1)[0])
     battle = await mog_db.get_battle(battle_id)
     if battle is None:
-        await cb.answer("Бой не найден", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "battle_not_found"), show_alert=True)
         return
     if battle.get("status") == "pending":
-        await cb.answer("Этот бой ещё не закончен — кинь фото!", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "battle_already_done"), show_alert=True)
         return
 
     # Реванш вызывает проигравший (при ничьей — принимавший вызывающий).
@@ -1609,15 +1627,17 @@ async def on_rematch(cb: CallbackQuery) -> None:
         opp = {"id": battle["challenger_id"], "name": battle["challenger_name"]}
 
     new_id = await mog_battles.create(battle["chat_id"], chal, opp)
-    await cb.answer("Реванш!", show_alert=False)
+    await cb.answer(mog_i18n.t(lang, "battle_rematch_alert"), show_alert=False)
     await cb.message.reply(
-        f"🔁 <b>РЕВАНШ!</b>\n\n"
-        f"{_esc(chal['name'])} снова вызывает {_esc(opp['name'])}! "
-        f"{_esc(opp['name'])}, кинь своё фото — и табло обновится.",
+        mog_i18n.t(
+            lang,
+            "battle_rematch_text",
+            challenger=_esc(chal["name"]),
+            opponent=_esc(opp["name"]),
+        ),
         parse_mode="HTML",
     )
     log.info("rematch #%s -> battle #%s", battle_id, new_id)
-
 
 # ---------------------------------------------------------------- MOG-АРЕНА (битва до 8, чат)
 def _remember_lobby(arena_id: int, message) -> None:
@@ -1628,7 +1648,7 @@ def _remember_lobby(arena_id: int, message) -> None:
         pass
 
 
-async def _arena_refresh(bot: Bot, arena_id: int) -> None:
+async def _arena_refresh(bot: Bot, arena_id: int, lang: str = "ru") -> None:
     """Перерисовывает живое лобби (edit), а если сообщение потеряно — постит заново."""
     from game import arena as mog_arena
     from game import db as mog_db
@@ -1637,8 +1657,8 @@ async def _arena_refresh(bot: Bot, arena_id: int) -> None:
     if not arena:
         return
     plist = await mog_arena.players(arena_id)
-    text = mog_arena.lobby_text(arena, plist)
-    kb = mog_arena.lobby_keyboard(arena, plist)
+    text = mog_arena.lobby_text(arena, plist, lang)
+    kb = mog_arena.lobby_keyboard(arena, plist, lang)
     target = _arena_lobby.get(arena_id)
     if target:
         chat_id, msg_id = target
@@ -1799,7 +1819,9 @@ async def _apply_arena_photo(msg: Message, bot: Bot, score: float, tier: str) ->
         return
     from game import arena as mog_arena
     from game import db as mog_db
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(msg.from_user)
     try:
         arena = await mog_db.get_active_arena(msg.chat.id)
         if not arena:
@@ -1818,23 +1840,21 @@ async def _apply_arena_photo(msg: Message, bot: Bot, score: float, tier: str) ->
         _pending_arena.pop(key, None)
         if not ok:
             return
-        await _arena_refresh(bot, arena["id"])
+        await _arena_refresh(bot, arena["id"], lang)
         if code == "joined":
             await msg.reply(
-                f"⚔️ Ты в арене! Твой МОГ: <b>{_fmt(score)}</b> · {tier}. "
-                "Ждём остальных 👇",
+                mog_i18n.t(lang, "arena_you_joined", score=_fmt(score), tier=tier),
                 parse_mode="HTML",
             )
         else:
             await msg.reply(
-                f"♻️ Балл в арене обновлён: <b>{_fmt(score)}</b> · {tier}.",
+                mog_i18n.t(lang, "arena_score_updated", score=_fmt(score), tier=tier),
                 parse_mode="HTML",
             )
     except Exception:  # noqa: BLE001 — арена не должна ронять обычный разбор
         log.exception("arena photo apply failed")
 
-
-async def _arena_render_lobby(message, arena_id: int) -> None:
+async def _arena_render_lobby(message, arena_id: int, lang: str = "ru") -> None:
     """Перерисовывает лобби-сообщение (не роня при старом/неизменном сообщении)."""
     from game import arena as mog_arena
     from game import db as mog_db
@@ -1845,16 +1865,15 @@ async def _arena_render_lobby(message, arena_id: int) -> None:
     plist = await mog_arena.players(arena_id)
     try:
         await message.edit_text(
-            mog_arena.lobby_text(arena, plist),
-            reply_markup=mog_arena.lobby_keyboard(arena, plist),
+            mog_arena.lobby_text(arena, plist, lang),
+            reply_markup=mog_arena.lobby_keyboard(arena, plist, lang),
             parse_mode="HTML",
         )
         _remember_lobby(arena_id, message)
     except Exception:  # noqa: BLE001 — текст не изменился или сообщение устарело
         pass
 
-
-async def _arena_finish(message, arena_id: int) -> None:
+async def _arena_finish(message, arena_id: int, lang: str = "ru") -> None:
     """Резолвит арену: публикует сетку плей-офф + неоновое табло-картинку."""
     from game import arena as mog_arena
     from game import db as mog_db
@@ -1863,20 +1882,19 @@ async def _arena_finish(message, arena_id: int) -> None:
     if not arena:
         return
     if not await mog_db.claim_arena_start(arena_id):
-        # ????? ??? ??????? (??????? ???? ?? ??????? / ?????????? ?? 8-? ??????).
         return
     plist = await mog_arena.resolve(arena_id)
     _arena_lobby.pop(arena_id, None)  # лобби больше не живое — редактировать нечего
-    text = mog_arena.result_text(arena, plist)
-    btext = mog_arena.bracket_text(arena, plist)
-    kb = mog_arena.rematch_keyboard(arena_id)
+    text = mog_arena.result_text(arena, plist, lang)
+    btext = mog_arena.bracket_text(arena, plist, lang)
+    kb = mog_arena.rematch_keyboard(arena_id, lang)
     shown = btext or text
     try:
         await message.edit_text(shown, reply_markup=kb, parse_mode="HTML")
     except Exception:  # noqa: BLE001
         await message.answer(shown, reply_markup=kb, parse_mode="HTML")
     try:
-        pic = await asyncio.to_thread(_arena_board_image, plist)
+        pic = await asyncio.to_thread(_arena_board_image, plist, lang)
     except Exception:  # noqa: BLE001
         pic = None
         log.exception("arena board image failed")
@@ -1890,14 +1908,14 @@ async def _arena_finish(message, arena_id: int) -> None:
         except Exception:  # noqa: BLE001
             log.exception("arena board send failed")
 
-
 @dp.message(Command("arena", "арена"))
 async def cmd_arena(msg: Message) -> None:
     """Открывает чатовую битву МОГ до 8 игроков (без мини-аппа)."""
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(msg.from_user)
     if msg.chat.type == "private":
-        await msg.answer(
-            "⚔️ Арена — для группового чата. Добавь меня в группу и вызови /arena"
-        )
+        await msg.answer(mog_i18n.t(lang, "arena_private"))
         return
     from game import arena as mog_arena
     from game import db as mog_db
@@ -1909,8 +1927,8 @@ async def cmd_arena(msg: Message) -> None:
     arena, _created = await mog_arena.create(msg.chat.id, host)
     plist = await mog_arena.players(arena["id"])
     sent = await msg.answer(
-        mog_arena.lobby_text(arena, plist),
-        reply_markup=mog_arena.lobby_keyboard(arena, plist),
+        mog_arena.lobby_text(arena, plist, lang),
+        reply_markup=mog_arena.lobby_keyboard(arena, plist, lang),
         parse_mode="HTML",
     )
     _remember_lobby(arena["id"], sent)
@@ -1921,12 +1939,14 @@ async def on_arena_join(cb: CallbackQuery) -> None:
     arena_id = int(cb.data.split(":", 1)[1])
     from game import arena as mog_arena
     from game import db as mog_db
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(cb.from_user)
     await mog_db.get_or_create_user(
         cb.from_user.id, cb.from_user.full_name, cb.from_user.username or ""
     )
     user = {"id": cb.from_user.id, "name": cb.from_user.full_name}
-    ok, reason, code = await mog_arena.join(arena_id, user)
+    ok, reason, code = await mog_arena.join(arena_id, user, lang)
     if not ok:
         await cb.answer(reason, show_alert=True)
         # Нет ролла — не тупик: просим фото прямо в чат и запоминаем ожидание.
@@ -1939,8 +1959,7 @@ async def on_arena_join(cb: CallbackQuery) -> None:
             )
             try:
                 await cb.message.answer(
-                    f"⚔️ {mention}, кинь фото сюда 👇\n"
-                    "Я сразу впишу тебя в арену — со свежим МОГом, без повторных кнопок.",
+                    mog_i18n.t(lang, "arena_ask_photo", mention=mention),
                     parse_mode="HTML",
                 )
             except Exception:  # noqa: BLE001 — не роняем вход из-за сообщения
@@ -1949,43 +1968,51 @@ async def on_arena_join(cb: CallbackQuery) -> None:
     await cb.answer(reason)
     arena = await mog_db.get_arena(arena_id)
     if arena and await mog_db.arena_count(arena_id) >= arena["max_players"]:
-        await _arena_finish(cb.message, arena_id)
+        await _arena_finish(cb.message, arena_id, lang)
     else:
-        await _arena_render_lobby(cb.message, arena_id)
+        await _arena_render_lobby(cb.message, arena_id, lang)
 
 
 @dp.callback_query(F.data.startswith("arena_start:"))
 async def on_arena_start(cb: CallbackQuery) -> None:
     arena_id = int(cb.data.split(":", 1)[1])
     from game import arena as mog_arena
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(cb.from_user)
     plist = await mog_arena.players(arena_id)
     if not any(p["user_id"] == cb.from_user.id for p in plist):
-        await cb.answer("Сначала жми «Я в деле» 👇", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "arena_need_join"), show_alert=True)
         return
     if len(plist) < mog_arena.MIN_PLAYERS:
-        await cb.answer(f"Нужно минимум {mog_arena.MIN_PLAYERS} бойца", show_alert=True)
+        await cb.answer(
+            mog_i18n.t(lang, "arena_need_min", n=mog_arena.MIN_PLAYERS), show_alert=True
+        )
         return
-    await cb.answer("Старт! 🔥")
-    await _arena_finish(cb.message, arena_id)
+    await cb.answer(mog_i18n.t(lang, "arena_start_alert"))
+    await _arena_finish(cb.message, arena_id, lang)
 
 
 @dp.callback_query(F.data.startswith("arena_leave:"))
 async def on_arena_leave(cb: CallbackQuery) -> None:
     arena_id = int(cb.data.split(":", 1)[1])
     from game import arena as mog_arena
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(cb.from_user)
     ok = await mog_arena.leave(arena_id, cb.from_user.id)
-    await cb.answer("Вышел из арены" if ok else "Ты и не был в деле")
+    await cb.answer(mog_i18n.t(lang, "arena_left" if ok else "arena_not_in"))
     if ok:
-        await _arena_render_lobby(cb.message, arena_id)
+        await _arena_render_lobby(cb.message, arena_id, lang)
 
 
 @dp.callback_query(F.data.startswith("arena_new:"))
 async def on_arena_new(cb: CallbackQuery) -> None:
     from game import arena as mog_arena
     from game import db as mog_db
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(cb.from_user)
     await mog_db.get_or_create_user(
         cb.from_user.id, cb.from_user.full_name, cb.from_user.username or ""
     )
@@ -1993,13 +2020,12 @@ async def on_arena_new(cb: CallbackQuery) -> None:
     arena, _created = await mog_arena.create(cb.message.chat.id, host)
     plist = await mog_arena.players(arena["id"])
     sent = await cb.message.answer(
-        mog_arena.lobby_text(arena, plist),
-        reply_markup=mog_arena.lobby_keyboard(arena, plist),
+        mog_arena.lobby_text(arena, plist, lang),
+        reply_markup=mog_arena.lobby_keyboard(arena, plist, lang),
         parse_mode="HTML",
     )
     _remember_lobby(arena["id"], sent)
-    await cb.answer("Новая арена ⚔️")
-
+    await cb.answer(mog_i18n.t(lang, "arena_new_alert"))
 
 # ───────────────────────── ТЕСТОВЫЙ ТУРНИР (соло, до 8 фото) ─────────────────
 # Зачем: в чате никого нет и баттл не с кем запустить — человек кидает свои фото,
@@ -2077,19 +2103,19 @@ async def _tt_album(bot: Bot, st: dict) -> None:
 
 async def _tt_open(msg: Message, bot: Bot, *, force_new: bool = False) -> None:
     """Открывает сбор фото (или возвращает уже открытый)."""
+    from game import i18n as mog_i18n
     from game import tournament as mog_tt
 
+    lang = await _lang_for(msg.from_user)
     uid = msg.from_user.id
     if msg.chat.type != "private":
-        await msg.answer(
-            "🏟 Тестовый турнир — только в личке: напиши мне /tournament в ЛС."
-        )
+        await msg.answer(mog_i18n.t(lang, "tt_private"))
         return
     st = _tt_get(uid)
     if not st or force_new:
         if not await _has_consent(uid):
             await _send_consent_prompt(
-                msg, bot, None, hint="После согласия напиши /tournament ещё раз."
+                msg, bot, None, hint=mog_i18n.t(lang, "tt_consent_hint")
             )
             return
         st = {
@@ -2104,12 +2130,14 @@ async def _tt_open(msg: Message, bot: Bot, *, force_new: bool = False) -> None:
         _tournaments[uid] = st
     elif st["stage"] != "collect":
         # Уже на этапе расстановки — не начинаем заново, просто напоминаем.
-        await msg.answer("🏟 Турнир уже открыт — жми «Готово» или «Отмена».")
+        await msg.answer(mog_i18n.t(lang, "tt_already_open"))
         return
     await _tt_panel(
-        bot, st, mog_tt.collect_text(len(st["photos"])), mog_tt.collect_keyboard(len(st["photos"]))
+        bot,
+        st,
+        mog_tt.collect_text(len(st["photos"]), lang),
+        mog_tt.collect_keyboard(len(st["photos"]), lang),
     )
-
 
 @dp.message(Command("tournament", "tt", "турнир"))
 async def cmd_tournament(msg: Message, bot: Bot) -> None:
@@ -2125,15 +2153,15 @@ async def on_tt_new(cb: CallbackQuery, bot: Bot) -> None:
 
 async def _tt_add_photo(msg: Message, bot: Bot, file_id: str) -> None:
     """Считает МОГ фото сразу и хранит ТОЛЬКО file_id + балл (байтов не держим)."""
+    from game import i18n as mog_i18n
     from game import tournament as mog_tt
 
+    lang = await _lang_for(msg.from_user)
     st = _tt_get(msg.from_user.id)
     if not st or st["stage"] != "collect":
         return
     if len(st["photos"]) >= mog_tt.MAX_PHOTOS:
-        await msg.reply(
-            f"Максимум {mog_tt.MAX_PHOTOS} фото. Жми «✅ Готово» — и разводим пары."
-        )
+        await msg.reply(mog_i18n.t(lang, "tt_max_reached", n=mog_tt.MAX_PHOTOS))
         return
     try:
         tg_file = await bot.get_file(file_id)
@@ -2148,14 +2176,12 @@ async def _tt_add_photo(msg: Message, bot: Bot, file_id: str) -> None:
         phash = mog_rolls.photo_hash(raw)
     except Exception:  # noqa: BLE001
         log.exception("tournament photo failed")
-        await msg.reply("Не смог прочитать это фото — пропустил 🤷")
+        await msg.reply(mog_i18n.t(lang, "tt_read_fail"))
         return
     # В сетке одно и то же фото дважды бессмысленно: балл у него тот же,
     # а место в паре занимает. Отвечаем коротко и не считаем заново.
     if any(p.get("hash") == phash for p in st["photos"]):
-        await msg.reply(
-            "📸 Это фото уже в сетке. Кидай другое — иначе сам с собой в паре."
-        )
+        await msg.reply(mog_i18n.t(lang, "tt_dup"))
         return
     # 🖼 Миниатюра для VS-постеров: ≤720 px, ~100 КБ. Оригинал не держим —
     # но и не перекачиваем фото с Telegram на каждый бой.
@@ -2179,53 +2205,64 @@ async def _tt_add_photo(msg: Message, bot: Bot, file_id: str) -> None:
     st["order"].append(len(st["photos"]) - 1)
     st["ts"] = time.time()
     await _tt_panel(
-        bot, st, mog_tt.collect_text(len(st["photos"])), mog_tt.collect_keyboard(len(st["photos"]))
+        bot,
+        st,
+        mog_tt.collect_text(len(st["photos"]), lang),
+        mog_tt.collect_keyboard(len(st["photos"]), lang),
     )
-
 
 @dp.callback_query(F.data == "tt:done")
 async def on_tt_done(cb: CallbackQuery, bot: Bot) -> None:
     """Сбор закончен → альбом с номерами + панель расстановки пар."""
+    from game import i18n as mog_i18n
     from game import tournament as mog_tt
 
+    lang = await _lang_for(cb.from_user)
     st = _tt_get(cb.from_user.id)
     if not st or st["stage"] != "collect":
-        await cb.answer("Турнир уже закрыт", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "tt_closed_alert"), show_alert=True)
         return
     if len(st["photos"]) < mog_tt.MIN_PHOTOS:
-        await cb.answer(f"Нужно минимум {mog_tt.MIN_PHOTOS} фото", show_alert=True)
+        await cb.answer(
+            mog_i18n.t(lang, "tt_need_min", n=mog_tt.MIN_PHOTOS), show_alert=True
+        )
         return
     st["stage"] = "seed"
     st["picked"] = None
     st["order"] = list(range(len(st["photos"])))
-    await cb.answer("Погнали 🎛")
+    await cb.answer(mog_i18n.t(lang, "tt_go_alert"))
     await _tt_album(bot, st)
     await _tt_panel(
-        bot, st, mog_tt.panel_text(len(st["photos"]), None), mog_tt.slots_keyboard(len(st["photos"]))
+        bot,
+        st,
+        mog_tt.panel_text(len(st["photos"]), None, lang),
+        mog_tt.slots_keyboard(len(st["photos"]), lang=lang),
     )
 
 
 @dp.callback_query(F.data.startswith("tt:pick:"))
 async def on_tt_pick(cb: CallbackQuery, bot: Bot) -> None:
     """Двухтапный свап: выбрал слот — выбрал второй — поменялись местами."""
+    from game import i18n as mog_i18n
     from game import tournament as mog_tt
 
+    lang = await _lang_for(cb.from_user)
     st = _tt_get(cb.from_user.id)
     if not st or st["stage"] != "seed":
-        await cb.answer("Расстановка уже закончилась", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "tt_seed_over"), show_alert=True)
         return
     slot = int(cb.data.split(":")[-1])
     if slot < 1 or slot > len(st["order"]):
-        await cb.answer("Такого слота нет", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "tt_no_slot"), show_alert=True)
         return
     if st["picked"] is None:
         st["picked"] = slot
-        await cb.answer(f"Слот {slot} — выбери второй")
+        await cb.answer(mog_i18n.t(lang, "tt_slot_pick", n=slot))
         await _tt_panel(
             bot,
             st,
-            mog_tt.panel_text(len(st["order"]), slot),
-            mog_tt.slots_keyboard(len(st["order"]), slot),
+            mog_tt.panel_text(len(st["order"]), slot, lang),
+            mog_tt.slots_keyboard(len(st["order"]), slot, lang),
         )
         return
     first = st["picked"]
@@ -2235,31 +2272,31 @@ async def on_tt_pick(cb: CallbackQuery, bot: Bot) -> None:
             st["order"][slot - 1],
             st["order"][first - 1],
         )
-        await cb.answer(f"Поменял {first} ↔ {slot}")
+        await cb.answer(mog_i18n.t(lang, "tt_swapped", a=first, b=slot))
         await _tt_album(bot, st)
     else:
-        await cb.answer("Отменил выбор")
+        await cb.answer(mog_i18n.t(lang, "tt_pick_cancelled"))
     await _tt_panel(
         bot,
         st,
-        mog_tt.panel_text(len(st["order"]), None),
-        mog_tt.slots_keyboard(len(st["order"])),
+        mog_tt.panel_text(len(st["order"]), None, lang),
+        mog_tt.slots_keyboard(len(st["order"]), lang=lang),
     )
 
-
-async def _tt_tick(bot: Bot, status, done: int, total: int) -> None:
+async def _tt_tick(bot: Bot, status, done: int, total: int, lang: str = "ru") -> None:
     """Счётчик рендера: одна строка, которая правится на месте."""
     if status is None:
         return
+    from game import i18n as mog_i18n
+
     try:
         await bot.edit_message_text(
-            f"🎬 Рендерю постеры… {done}/{total}",
+            mog_i18n.t(lang, "tt_rendering", done=done, total=total),
             chat_id=status.chat.id,
             message_id=status.message_id,
         )
     except Exception:  # noqa: BLE001 — «message is not modified» и прочее
         pass
-
 
 async def _tt_safe_send(
     bot: Bot, chat_id: int, text: str, *, parse_mode: str | None = None, photo=None
@@ -2287,24 +2324,26 @@ async def _tt_safe_send(
 @dp.callback_query(F.data == "tt:fight")
 async def on_tt_fight(cb: CallbackQuery, bot: Bot) -> None:
     """Играет сетку по текущему порядку и показывает чемпиона."""
+    from game import i18n as mog_i18n
     from game import tournament as mog_tt
 
+    lang = await _lang_for(cb.from_user)
     st = _tt_get(cb.from_user.id)
     if not st or st["stage"] != "seed":
-        await cb.answer("Сетка уже сыграна", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "tt_bracket_done"), show_alert=True)
         return
     items = _tt_ordered(st)
     rounds, champion = mog_tt.build_rounds(items)
     if not champion:
-        await cb.answer("Нужно минимум 2 фото", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "tt_need_min", n=2), show_alert=True)
         return
     st["stage"] = "done"
     await cb.answer("FIGHT! ⚔️")
     await _tt_panel(
         bot,
         st,
-        mog_tt.result_header(rounds, champion, total=len(items)),
-        mog_tt.fight_keyboard(),
+        mog_tt.result_header(rounds, champion, total=len(items), lang=lang),
+        mog_tt.fight_keyboard(lang),
     )
 
     # 🎬 Каждый бой — отдельный пост: VS-постер + два абзаца. Панель выше
@@ -2318,26 +2357,24 @@ async def on_tt_fight(cb: CallbackQuery, bot: Bot) -> None:
     rng = mog_tt._rng(mog_tt._seed_of(rounds))
     battles_total = sum(1 for r in rounds for m in r if m[1] is not None)
     battles_done = 0
-    # Мгновенная обратная связь: рендер постеров занимает пару секунд, и без
-    # живого счётчика человек решает, что бот умер.
     status = None
     try:
         status = await bot.send_message(
-            chat_id, f"🎬 Рендерю постеры… 0/{battles_total}"
+            chat_id, mog_i18n.t(lang, "tt_rendering", done=0, total=battles_total)
         )
     except Exception:  # noqa: BLE001 — статус не обязателен
         log.exception("tt status failed")
     for i, matches in enumerate(rounds):
-        title = mog_tt._round_title(i, len(rounds))
+        title = mog_tt._round_title(i, len(rounds), lang)
         for a, b, w in matches:
             if b is None:
                 await _tt_safe_send(
-                    bot, chat_id, mog_tt.bye_post(a, title), parse_mode="HTML"
+                    bot, chat_id, mog_tt.bye_post(a, title, lang), parse_mode="HTML"
                 )
                 continue
             gap = abs(a["score"] - b["score"])
             caption = f"<b>{title}</b> · MOG\n\n" + mog_tt.match_post_text(
-                a, b, w, rng=rng
+                a, b, w, rng=rng, lang=lang
             )
             card = None
             if a.get("thumb") and b.get("thumb"):
@@ -2352,10 +2389,11 @@ async def on_tt_fight(cb: CallbackQuery, bot: Bot) -> None:
                         slot_b=b["slot"],
                         score_b=b["score"],
                         winner="a" if w is a else "b",
-                        verdict=mog_tt.verdict_label(gap),
+                        verdict=mog_tt.verdict_label(gap, lang),
                         gap=gap,
-                        note_a=mog_tt.top_note(a),
-                        note_b=mog_tt.top_note(b),
+                        note_a=mog_tt.top_note(a, lang),
+                        note_b=mog_tt.top_note(b, lang),
+                        lang=lang,
                     )
                 except Exception:  # noqa: BLE001 — текст остаётся текстом
                     log.exception("vs card failed")
@@ -2369,11 +2407,11 @@ async def on_tt_fight(cb: CallbackQuery, bot: Bot) -> None:
                 )
                 if ok:
                     battles_done += 1
-                    await _tt_tick(bot, status, battles_done, battles_total)
+                    await _tt_tick(bot, status, battles_done, battles_total, lang)
                     continue
             await _tt_safe_send(bot, chat_id, caption, parse_mode="HTML")
             battles_done += 1
-            await _tt_tick(bot, status, battles_done, battles_total)
+            await _tt_tick(bot, status, battles_done, battles_total, lang)
 
     if status is not None:
         try:
@@ -2381,7 +2419,7 @@ async def on_tt_fight(cb: CallbackQuery, bot: Bot) -> None:
         except Exception:  # noqa: BLE001 — статус мог уехать сам
             pass
 
-    champ_caption = mog_tt.champion_text(champion, total=len(items), rounds=rounds)
+    champ_caption = mog_tt.champion_text(champion, total=len(items), rounds=rounds, lang=lang)
     champ_card = None
     if champion.get("thumb"):
         try:
@@ -2391,8 +2429,9 @@ async def on_tt_fight(cb: CallbackQuery, bot: Bot) -> None:
                 slot=champion["slot"],
                 score=champion["score"],
                 tier=champion["tier"],
-                path=mog_tt.path_plain(rounds, champion),
-                crown=mog_tt.crown_line(champion),
+                path=mog_tt.path_plain(rounds, champion, lang),
+                crown=mog_tt.crown_line(champion, lang),
+                lang=lang,
             )
         except Exception:  # noqa: BLE001
             log.exception("champion card failed")
@@ -2414,12 +2453,13 @@ async def on_tt_fight(cb: CallbackQuery, bot: Bot) -> None:
         log.exception("champion photo failed")
         await _tt_safe_send(bot, chat_id, champ_caption, parse_mode="HTML")
 
-
 @dp.callback_query(F.data == "tt:reset")
 async def on_tt_reset(cb: CallbackQuery, bot: Bot) -> None:
     """Ещё раз: чистим альбом и начинаем сбор заново."""
+    from game import i18n as mog_i18n
     from game import tournament as mog_tt
 
+    lang = await _lang_for(cb.from_user)
     st = _tt_get(cb.from_user.id)
     if st:
         for msg_id in st.get("album", []):
@@ -2438,17 +2478,20 @@ async def on_tt_reset(cb: CallbackQuery, bot: Bot) -> None:
         "album": [],
         "panel_id": st.get("panel_id") if st else None,
     }
-    await cb.answer("Заново 🔁")
+    await cb.answer(mog_i18n.t(lang, "tt_reset_alert"))
     await _tt_panel(
         bot,
         _tournaments[uid],
-        mog_tt.collect_text(0),
-        mog_tt.collect_keyboard(0),
+        mog_tt.collect_text(0, lang),
+        mog_tt.collect_keyboard(0, lang),
     )
 
 
 @dp.callback_query(F.data == "tt:cancel")
 async def on_tt_cancel(cb: CallbackQuery, bot: Bot) -> None:
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(cb.from_user)
     st = _tt_get(cb.from_user.id)
     if st:
         for msg_id in st.get("album", []):
@@ -2457,12 +2500,11 @@ async def on_tt_cancel(cb: CallbackQuery, bot: Bot) -> None:
             except Exception:  # noqa: BLE001
                 pass
     _tournaments.pop(cb.from_user.id, None)
-    await cb.answer("Закрыто")
+    await cb.answer(mog_i18n.t(lang, "cancelled"))
     try:
-        await cb.message.edit_text("🏟 Турнир закрыт.")
+        await cb.message.edit_text(mog_i18n.t(lang, "tournament_closed"))
     except Exception:  # noqa: BLE001
         pass
-
 
 # ---------------------------------------------------------------- Stars (оплата)
 @dp.message(Command("buy"))
@@ -2503,12 +2545,14 @@ async def cmd_buy(msg: Message) -> None:
 
 @dp.callback_query(F.data.startswith("buy:"))
 async def on_buy(cb: CallbackQuery, bot: Bot) -> None:
+    from game import i18n as mog_i18n
     from game import payments
 
+    lang = await _lang_for(cb.from_user)
     key = (cb.data or "").split(":", 1)[-1]
     try:
         await payments.send_invoice(bot, cb.message.chat.id, key, cb.from_user.id)
-        await cb.answer("Счёт отправлен ⭐")
+        await cb.answer(mog_i18n.t(lang, "cards_sent"))
     except Exception as exc:  # noqa: BLE001
         log.exception("send_invoice failed")
         await cb.answer(PUBLIC_ERROR, show_alert=True)
@@ -2519,27 +2563,27 @@ async def on_buy(cb: CallbackQuery, bot: Bot) -> None:
 async def on_reroll(cb: CallbackQuery, bot: Bot) -> None:
     """Кнопка под карточкой: платный реролл ТОГО ЖЕ фото (байты из памяти)."""
     from game import db as mog_db
+    from game import i18n as mog_i18n
     from game import payments
 
+    lang = await _lang_for(cb.from_user)
     if _pending_photo(cb.from_user.id) is None:
-        await cb.answer("📸 Фото уже вышло из памяти — просто кинь его заново.", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "reroll_expired"), show_alert=True)
         return
     if cb.from_user.id in _owner_ids():
-        await cb.answer("🛠 Режим разработчика: реролл бесплатно")
+        await cb.answer(mog_i18n.t(lang, "reroll_owner_free"))
         await _do_reroll(cb.message, cb.from_user.id)
         return
-    # 🎁 Подарочный кредит — реролл бесплатно (без счёта).
     if await mog_db.spend_credit(cb.from_user.id, "reroll"):
-        await cb.answer("🎁 Реролл бесплатный — считаю!")
+        await cb.answer(mog_i18n.t(lang, "reroll_free"))
         await _do_reroll(cb.message, cb.from_user.id)
         return
     try:
         await payments.send_invoice(bot, cb.message.chat.id, "reroll", cb.from_user.id)
-        await cb.answer("Счёт на реролл отправлен ⭐")
+        await cb.answer(mog_i18n.t(lang, "reroll_invoice_sent"))
     except Exception:  # noqa: BLE001
         log.exception("reroll invoice failed")
         await cb.answer(PUBLIC_ERROR, show_alert=True)
-
 
 async def _do_reroll(msg: Message, user_id: int) -> None:
     """После оплаты: детерминированный «перекид» того же фото + запись в БД."""
@@ -2555,11 +2599,7 @@ async def _do_reroll(msg: Message, user_id: int) -> None:
             await mog_db.add_credit(user_id, "reroll", 1)
         except Exception:  # noqa: BLE001
             log.exception("reroll credit refund failed")
-        await msg.answer(
-            "🔄 Реролл оплачен, но фото уже вышло из памяти.\n"
-            "Вернул его кредитом: пришли фото и жми «🔄 Реролл» — спишется кредит, а не звёзды.",
-            parse_mode="HTML",
-        )
+        await msg.answer(mog_i18n.t(lang, "reroll_refund"), parse_mode="HTML")
         return
     raw = data[0]
     phash = mog_rolls.photo_hash(raw)
@@ -2587,7 +2627,7 @@ async def _do_reroll(msg: Message, user_id: int) -> None:
         pass
     mog_label = mog_i18n.t(lang, "mog_label")
     try:
-        card = await asyncio.to_thread(_mog_stamp, raw, score, tier)
+        card = await asyncio.to_thread(_mog_stamp, raw, score, tier, None, lang)
         await msg.answer_photo(
             BufferedInputFile(card, filename="mog_card.jpg"),
             caption=(
@@ -2640,30 +2680,33 @@ async def _do_reroll(msg: Message, user_id: int) -> None:
 async def on_studio(cb: CallbackQuery, bot: Bot) -> None:
     """Кнопка под карточкой: платная ванити-ретушь ТОГО ЖЕ фото (байты из памяти)."""
     from game import db as mog_db
+    from game import i18n as mog_i18n
     from game import payments
 
+    lang = await _lang_for(cb.from_user)
     if _pending_photo(cb.from_user.id) is None:
-        await cb.answer("📸 Фото уже вышло из памяти — кинь его заново.", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "studio_expired"), show_alert=True)
         return
     if cb.from_user.id in _owner_ids():
-        await cb.answer("🛠 Режим разработчика: Студия бесплатно")
+        await cb.answer(mog_i18n.t(lang, "studio_owner_free"))
         await _do_studio(cb.message, cb.from_user.id)
         return
-    # 🎁 Подарочный кредит — Студия бесплатно (без счёта).
     if await mog_db.spend_credit(cb.from_user.id, "studio"):
-        await cb.answer("🎁 Студия бесплатная — ретуширую!")
+        await cb.answer(mog_i18n.t(lang, "studio_free"))
         await _do_studio(cb.message, cb.from_user.id)
         return
     try:
         await payments.send_invoice(bot, cb.message.chat.id, "studio", cb.from_user.id)
-        await cb.answer("Счёт на Студию отправлен ⭐")
+        await cb.answer(mog_i18n.t(lang, "studio_invoice_sent"))
     except Exception:  # noqa: BLE001
         log.exception("studio invoice failed")
         await cb.answer(PUBLIC_ERROR, show_alert=True)
 
-
 async def _do_studio(msg: Message, user_id: int) -> None:
     """После оплаты: отдать отретушированную карточку (балл не меняется)."""
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(user_id)
     data = _pending_photo(user_id)
     if not data:
         from game import db as mog_db
@@ -2672,45 +2715,45 @@ async def _do_studio(msg: Message, user_id: int) -> None:
             await mog_db.add_credit(user_id, "studio", 1)
         except Exception:  # noqa: BLE001
             log.exception("studio credit refund failed")
-        await msg.answer(
-            "🎨 Оплачено, но фото уже вышло из памяти.\n"
-            "Вернул кредитом: пришли фото и жми «🎨 Студия» — спишется кредит.",
-            parse_mode="HTML",
-        )
+        await msg.answer(mog_i18n.t(lang, "studio_refund"), parse_mode="HTML")
         return
     raw = data[0]
     score, tier = _mog_score_tier(raw)
     try:
-        card = await asyncio.to_thread(_studio_photo, raw, score, tier)
+        card = await asyncio.to_thread(_studio_photo, raw, score, tier, lang)
         await msg.answer_photo(
             BufferedInputFile(card, filename="mog_studio.jpg"),
-            caption=(
-                f"🎨 <b>MOG STUDIO · {_fmt(score)} · {tier}</b>\n"
-                "Ретушь + золотая рамка. Чистая ванити — балл не менялся."
-            ),
+            caption=mog_i18n.t(lang, "studio_caption", score=_fmt(score), tier=tier),
             parse_mode="HTML",
             reply_markup=await _card_keyboard_for(user_id),
         )
     except Exception:  # noqa: BLE001
         log.exception("studio card failed")
-        await msg.answer("🎨 Не смог обработать — попробуй ещё раз.")
-
+        await msg.answer(mog_i18n.t(lang, "studio_err"))
 
 # ------------------------------------------------------- подарки (🎁, 15/35 ⭐)
 _GIFT_LABEL = {"reroll": "🔄 Реролл", "studio": "🎨 Студия"}
 
 
+def _gift_label(kind: str, lang: str) -> str:
+    from game import i18n as mog_i18n
+
+    key = "gift_label_reroll" if kind == "reroll" else "gift_label_studio"
+    return mog_i18n.t(lang, key) if kind in _GIFT_LABEL else kind
+
+
 @dp.callback_query(F.data == "gift")
 async def on_gift(cb: CallbackQuery) -> None:
     """Меню подарков: что подарить другу."""
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(cb.from_user)
     rows = [
-        [InlineKeyboardButton(text="🔄 Реролл — 15 ⭐", callback_data="gift_buy:reroll")],
-        [InlineKeyboardButton(text="🎨 Студия — 35 ⭐", callback_data="gift_buy:studio")],
+        [InlineKeyboardButton(text=mog_i18n.t(lang, "gift_reroll_btn"), callback_data="gift_buy:reroll")],
+        [InlineKeyboardButton(text=mog_i18n.t(lang, "gift_studio_btn"), callback_data="gift_buy:studio")],
     ]
     await cb.message.answer(
-        "🎁 <b>Подарок другу</b>\n"
-        "Выбери, что подарить — бот выдаст карточку-подарок, перешли её другу. "
-        "Кто первый нажмёт «Забрать» — тому и достанется.",
+        mog_i18n.t(lang, "gift_title") + "\n" + mog_i18n.t(lang, "gift_body"),
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
         parse_mode="HTML",
     )
@@ -2719,15 +2762,17 @@ async def on_gift(cb: CallbackQuery) -> None:
 
 @dp.callback_query(F.data.startswith("gift_buy:"))
 async def on_gift_buy(cb: CallbackQuery, bot: Bot) -> None:
+    from game import i18n as mog_i18n
     from game import payments
 
+    lang = await _lang_for(cb.from_user)
     kind = (cb.data or "").split(":", 1)[-1]
     if kind not in _GIFT_LABEL:
-        await cb.answer("Неизвестный подарок.", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "gift_bad"), show_alert=True)
         return
     try:
         await payments.send_invoice(bot, cb.message.chat.id, f"gift_{kind}", cb.from_user.id)
-        await cb.answer("Счёт на подарок отправлен ⭐")
+        await cb.answer(mog_i18n.t(lang, "gift_invoice_sent"))
     except Exception:  # noqa: BLE001
         log.exception("gift invoice failed")
         await cb.answer(PUBLIC_ERROR, show_alert=True)
@@ -2736,49 +2781,51 @@ async def on_gift_buy(cb: CallbackQuery, bot: Bot) -> None:
 @dp.callback_query(F.data.startswith("gift_claim:"))
 async def on_gift_claim(cb: CallbackQuery) -> None:
     from game import db as mog_db
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(cb.from_user)
     token = (cb.data or "").split(":", 1)[-1]
     ok, kind, reason = await mog_db.claim_gift_token(token, cb.from_user.id)
     if not ok:
         note = {
-            "used": "😔 Этот подарок уже забрали.",
-            "not_found": "Подарок не найден.",
-        }.get(reason, "Не получилось забрать подарок.")
+            "used": mog_i18n.t(lang, "gift_used"),
+            "not_found": mog_i18n.t(lang, "gift_not_found"),
+        }.get(reason, mog_i18n.t(lang, "gift_claim_fail"))
         await cb.answer(note, show_alert=True)
         return
-    label = _GIFT_LABEL.get(kind, kind)
+    label = _gift_label(kind, lang)
     await cb.message.answer(
-        f"🎉 <b>Тебе подарок: {label}!</b>\n"
-        f"Кинь фото — и жми «{label} — бесплатно 🎁» под карточкой 👇",
+        mog_i18n.t(lang, "gift_claimed", label=label),
         parse_mode="HTML",
     )
-    await cb.answer("Подарок твой 🎁")
+    await cb.answer(mog_i18n.t(lang, "gift_claimed_btn"))
 
 
 async def _send_gift(msg: Message, product: dict) -> None:
     """Выдаёт пересылаемую карточку-подарок с кнопкой «Забрать»."""
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(msg.from_user)
     kind = product.get("gift_kind") or product.get("gift") or ""
     token = product.get("gift_token") or ""
-    label = _GIFT_LABEL.get(kind, kind)
+    label = _gift_label(kind, lang)
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🎁 Забрать подарок", callback_data=f"gift_claim:{token}")]
+            [InlineKeyboardButton(text=mog_i18n.t(lang, "gift_claim_btn"), callback_data=f"gift_claim:{token}")]
         ]
     )
     await msg.answer(
-        f"🎁 <b>Подарок готов: {label}</b>\n\n"
-        "Перешли это сообщение другу — кто первый нажмёт «Забрать», "
-        "тому подарок и достанется.",
+        mog_i18n.t(lang, "gift_send_card", label=label),
         reply_markup=kb,
         parse_mode="HTML",
     )
-
 
 @dp.pre_checkout_query()
 async def on_pre_checkout(q: PreCheckoutQuery, bot: Bot) -> None:
     from game import payments
 
-    ok, err = payments.validate_payload(q.invoice_payload)
+    lang = await _lang_for(getattr(q, "from_user", None) or 0)
+    ok, err = payments.validate_payload(q.invoice_payload, lang)
     await bot.answer_pre_checkout_query(q.id, ok=ok, error_message=err)
 
 
@@ -3041,16 +3088,29 @@ def annotate_weakspots(image_bytes: bytes, stats: dict) -> tuple[bytes, list]:
     return buf.getvalue(), items
 
 
-def spots_caption(items: list) -> str:
-    from game import config as mog_config
+def spots_caption(items: list, lang: str = "ru") -> str:
+    from game import i18n as mog_i18n
 
-    weak = [f"{lab} {sc}" for _k, lab, sc, _c in items if sc < 40]
-    good = [f"{lab} {sc}" for _k, lab, sc, _c in items if sc >= 60]
-    lines = ["🎯 <b>СЛАБЫЕ МЕСТА</b> · неон-скан", ""]
-    lines.append("▫️ просадки: " + (", ".join(weak) if weak else "нет"))
-    lines.append("✦ сильные: " + (", ".join(good) if good else "нет"))
-    lines.append("")
-    lines.append(f"<i>{mog_config.DISCLAIMER}</i>")
+    def _lab(key: str, default: str) -> str:
+        k = f"spot_{key}"
+        val = mog_i18n.t(lang, k)
+        return default if val == k else val
+
+    weak = [
+        f"{_lab(_k, lab)} {sc}" for _k, lab, sc, _c in items if sc < 40
+    ]
+    good = [
+        f"{_lab(_k, lab)} {sc}" for _k, lab, sc, _c in items if sc >= 60
+    ]
+    none = mog_i18n.t(lang, "spots_none")
+    lines = [
+        mog_i18n.t(lang, "spots_title"),
+        "",
+        mog_i18n.t(lang, "spots_weak", list=", ".join(weak) if weak else none),
+        mog_i18n.t(lang, "spots_strong", list=", ".join(good) if good else none),
+        "",
+        f"<i>{mog_i18n.disclaimer(lang)}</i>",
+    ]
     return "\n".join(lines)
 
 
@@ -3058,17 +3118,20 @@ def spots_caption(items: list) -> str:
 # Возвращает то же фото с неон-штампом «МОГ <балл> · тир» в углу — для репоста.
 
 
-def _load_font(size: int):
-    """Кириллический шрифт: сперва наш в репо, потом системные, потом дефолт."""
+def _load_font(size: int, lang: str = "ru"):
+    """Кириллический/китайский шрифт: сперва наш в репо, потом системные, потом дефолт."""
     from PIL import ImageFont
 
     here = os.path.dirname(os.path.abspath(__file__))
-    for path in (
+    candidates = [
         os.path.join(here, "assets", "fonts", "DejaVuSans-Bold.ttf"),
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
         r"C:\Windows\Fonts\arialbd.ttf",
-    ):
+    ]
+    if lang == "zh":
+        candidates.insert(0, os.path.join(here, "assets", "fonts", "ZCOOLKuaiLe-Regular.ttf"))
+    for path in candidates:
         try:
             return ImageFont.truetype(path, size)
         except Exception:  # noqa: BLE001
@@ -3078,15 +3141,14 @@ def _load_font(size: int):
     except Exception:  # noqa: BLE001
         return ImageFont.load_default()
 
-
-def _studio_photo(photo_bytes: bytes, score: float, tier: str) -> bytes:
+def _studio_photo(photo_bytes: bytes, score: float, tier: str, lang: str = "ru") -> bytes:
     """Ванити-ретушь карточки: сглаживание + прохладный тон + бирюзовая рамка
     + бейдж «MOG STUDIO». Балл/тир НЕ меняются — это чистая косметика."""
     import io
 
     from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
-    base = Image.open(io.BytesIO(_mog_stamp(photo_bytes, score, tier))).convert("RGB")
+    base = Image.open(io.BytesIO(_mog_stamp(photo_bytes, score, tier, lang=lang))).convert("RGB")
     # мягкое «ретушное» сглаживание (blend с блюром ≈ лёгкое билатеральное)
     smooth = base.filter(ImageFilter.GaussianBlur(1.2))
     img = Image.blend(base, smooth, 0.35)
@@ -3105,7 +3167,7 @@ def _studio_photo(photo_bytes: bytes, score: float, tier: str) -> bytes:
         width=max(2, frame // 3),
     )
 
-    f = _load_font(max(16, int(w * 0.045)))
+    f = _load_font(max(16, int(w * 0.045)), lang)
     label = "★ MOG STUDIO ★"
     try:
         tb = draw.textbbox((0, 0), label, font=f)
@@ -3123,7 +3185,7 @@ def _studio_photo(photo_bytes: bytes, score: float, tier: str) -> bytes:
     return out.getvalue()
 
 
-def _arena_board_image(players: list[dict]) -> bytes | None:
+def _arena_board_image(players: list[dict], lang: str = "ru") -> bytes | None:
     """Неоновое табло арены: ранкинг по score (JPEG bytes | None)."""
     if not players:
         return None
@@ -3146,14 +3208,18 @@ def _arena_board_image(players: list[dict]) -> bytes | None:
     neon = [pal.MINT, pal.ACCENT, pal.WEAK]
     gold = pal.MINT
 
-    f_title = _load_font(46)
-    f_rank = _load_font(34)
-    f_name = _load_font(30)
-    f_score = _load_font(34)
-    f_tier = _load_font(20)
+    f_title = _load_font(46, lang)
+    f_rank = _load_font(34, lang)
+    f_name = _load_font(30, lang)
+    f_score = _load_font(34, lang)
+    f_tier = _load_font(20, lang)
 
     draw.text((40, 30), "MOG ARENA", font=f_title, fill=pal.INK)
-    draw.text((44, 90), "itogovoe tablo / final ranking", font=f_tier, fill=pal.MUTED)
+    sub = {
+        "en": "final ranking",
+        "zh": "最终排名",
+    }.get(lang, "itogovoe tablo / final ranking")
+    draw.text((44, 90), sub, font=f_tier, fill=pal.MUTED)
 
     maxs = max((p["score"] for p in ranked), default=1.0) or 1.0
     for i, p in enumerate(ranked):
@@ -3239,7 +3305,7 @@ async def _send_mog_card(
         )
     card: bytes | None = None
     try:
-        card = await asyncio.to_thread(_mog_stamp, raw, score, tier, battle)
+        card = await asyncio.to_thread(_mog_stamp, raw, score, tier, battle, lang)
     except Exception:  # noqa: BLE001 — без PIL печать недоступна, но фото отправим
         log.exception("stamp failed — отправляю фото без печати")
     try:
@@ -3380,21 +3446,27 @@ async def cmd_card(msg: Message) -> None:
 
 @dp.callback_query(F.data == "card:make")
 async def on_card_make(cb: CallbackQuery) -> None:
-    await cb.answer("Собираю карточку…")
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(cb.from_user)
+    await cb.answer(mog_i18n.t(lang, "card_make_status"))
     await _send_story_card(cb.message, cb.from_user)
 
 
 @dp.callback_query(F.data.startswith("card:file:"))
 async def on_card_file(cb: CallbackQuery) -> None:
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(cb.from_user)
     token = (cb.data or "").split(":", 2)[-1]
     item = _story_cache.get(token)
     if not item or time.time() - item[0] > _STORY_TTL:
-        await cb.answer("Карточка устарела — собери заново.", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "card_expired"), show_alert=True)
         return
-    await cb.answer("Отправляю файлом…")
+    await cb.answer(mog_i18n.t(lang, "card_file_status"))
     await cb.message.answer_document(
         BufferedInputFile(item[1], filename="mog_story.jpg"),
-        caption="🖼 Карточка файлом — без сжатия Telegram.",
+        caption=mog_i18n.t(lang, "card_file_caption"),
     )
 
 async def _resolve_duel_link(msg: Message, bot: Bot, score: float) -> None:
@@ -3406,7 +3478,9 @@ async def _resolve_duel_link(msg: Message, bot: Bot, score: float) -> None:
     if msg.chat.type != "private":
         return
     from game import duel_link as mog_duel
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(msg.from_user)
     try:
         result = await mog_duel.resolve_for(msg.from_user.id, score)
     except Exception:  # noqa: BLE001 — дуэль не должна ронять разбор фото
@@ -3414,18 +3488,19 @@ async def _resolve_duel_link(msg: Message, bot: Bot, score: float) -> None:
         return
     if not result:
         return
-    board = mog_duel.result_text(result)
+    board = mog_duel.result_text(result, lang)
     await msg.answer(board, parse_mode="HTML")
-    # Вызывающий в другом чате/личке — пишем ему результат тоже.
+    # Вызывающий в другом чате/личке — пишем ему результат тоже (на его языке).
     try:
+        c_lang = await _lang_for(int(result["challenger_id"]))
+        c_board = mog_duel.result_text(result, c_lang)
         await bot.send_message(
             int(result["challenger_id"]),
-            "⚔️ <b>Бой окончен!</b>\n\n" + board,
+            mog_i18n.t(c_lang, "duel_done_head") + "\n\n" + c_board,
             parse_mode="HTML",
         )
     except Exception:  # noqa: BLE001 — заблокировал бот
         log.warning("не смог прислать табло вызывающему", exc_info=True)
-
 
 _CARD_MAX_SIDE = 1440  # канон рендера: больше Telegram всё равно сжимает
 
@@ -3480,7 +3555,7 @@ def _ellipsize(text: str, font, max_w: int, probe) -> str:
     return (text[:lo].rstrip() + "…") if lo else "…"
 
 
-def _battle_bar(W: int, H: int, battle: dict):
+def _battle_bar(W: int, H: int, battle: dict, lang: str = "ru"):
     """Нижняя полоса-табло: ИМЯ 7.2041 / VS / ИМЯ 6.1012 + вердикт.
 
     Геометрия — от короткой стороны кадра и от реально измеренной ширины текста,
@@ -3497,12 +3572,18 @@ def _battle_bar(W: int, H: int, battle: dict):
     you_s = f'{_fmt(battle["you_score"])}'
     foe_s = f'{_fmt(battle["foe_score"])}'
     margin = abs(battle["you_score"] - battle["foe_score"])
+    _verdict_words = {
+        "ru": ("НИЧЬЯ", "ПОБЕДА", "ПРОИГРЫШ"),
+        "en": ("DRAW", "WIN", "LOSS"),
+        "zh": ("平局", "胜", "负"),
+    }
+    v_draw, v_win, v_lose = _verdict_words.get(lang, _verdict_words["ru"])
     if draw_flag:
-        verdict = "НИЧЬЯ"
+        verdict = v_draw
     elif won:
-        verdict = f"ПОБЕДА  +{_fmt(margin)}"
+        verdict = f"{v_win}  +{_fmt(margin)}"
     else:
-        verdict = f"ПРОИГРЫШ  -{_fmt(margin)}"
+        verdict = f"{v_lose}  -{_fmt(margin)}"
 
     unit = min(W, H)
     probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
@@ -3527,9 +3608,9 @@ def _battle_bar(W: int, H: int, battle: dict):
     col_w = (W - 2 * pad - max(10, int(unit * 0.07))) // 2
 
     def layout(size_big: int) -> dict:
-        f_big = _load_font(size_big)
-        f_small = _load_font(max(7, int(size_big * 0.52)))
-        h_name, h_big = h_of("А", f_small), h_of("0", f_big)
+        f_big = _load_font(size_big, lang)
+        f_small = _load_font(max(7, int(size_big * 0.52)), lang)
+        h_name, h_big = h_of("0", f_small), h_of("0", f_big)
         gap1 = max(2, int(size_big * 0.10))
         gap2 = max(2, int(size_big * 0.16))
         h_bar = pad + h_name + gap1 + h_big + gap2 + h_name + pad
@@ -3539,7 +3620,7 @@ def _battle_bar(W: int, H: int, battle: dict):
     # 1) балл «8.8888» обязан влезть в свою колонку
     size_big = max(9, int(unit * 0.052))
     for _ in range(8):
-        w_num = w_of("8.8888", _load_font(size_big)) or 1
+        w_num = w_of("8.8888", _load_font(size_big, lang)) or 1
         if w_num <= col_w or size_big <= 9:
             break
         size_big = max(9, int(size_big * col_w / w_num))
@@ -3557,8 +3638,14 @@ def _battle_bar(W: int, H: int, battle: dict):
     d = ImageDraw.Draw(bar)
     d.rectangle([0, 0, W, max(2, h // 40)], fill=accent + (255,))
 
-    you_n = _ellipsize(battle.get("you_name") or "ты", f_small, col_w, probe)
-    foe_n = _ellipsize(battle.get("foe_name") or "соперник", f_small, col_w, probe)
+    from game import i18n as _bar_i18n
+
+    you_n = _ellipsize(
+        battle.get("you_name") or _bar_i18n.t(lang, "battle_you"), f_small, col_w, probe
+    )
+    foe_n = _ellipsize(
+        battle.get("foe_name") or _bar_i18n.t(lang, "battle_foe"), f_small, col_w, probe
+    )
 
     y_name = pad
     y_score = y_name + L["h_name"] + L["gap1"]
@@ -3598,7 +3685,7 @@ def _nye_chip_year() -> str:
         return "2027"
 
 
-def _mog_stamp(photo_bytes: bytes, score: float, tier: str, battle: dict | None = None) -> bytes:
+def _mog_stamp(photo_bytes: bytes, score: float, tier: str, battle: dict | None = None, lang: str = "ru") -> bytes:
     """Фото + неон-печать «МОГ <балл> · тир» в правом нижнем углу (JPEG bytes).
 
     Если передан battle — снизу добавляется табло: оба балла и вердикт.
@@ -3611,29 +3698,31 @@ def _mog_stamp(photo_bytes: bytes, score: float, tier: str, battle: dict | None 
     bar = None
     if battle:
         try:
-            bar, banner_h = _battle_bar(W, H, battle)
+            bar, banner_h = _battle_bar(W, H, battle, lang)
         except Exception:  # noqa: BLE001 — табло не должно ломать карточку
             log.exception("battle bar failed")
             banner_h = 0
     color = _neon_color(int(round(score / 10.0 * 100)))
-    lab, sc, ti = "МОГ", f"{_fmt(score)}", tier.upper()
+    from game import i18n as _stamp_i18n
+
+    lab, sc, ti = _stamp_i18n.t(lang, "mog_label"), f"{_fmt(score)}", tier.upper()
 
     # Печать ≈ 34% короткой стороны, но не больше 52% (иначе на миниатюре
     # закрывает лицо) и не меньше 22% (иначе нечитаемо). Всё — доли, не px.
     unit = min(W, H)
     target_w = min(max(int(unit * 0.34), int(unit * 0.22)), int(unit * 0.52))
     size = max(9, int(target_w * 0.20))
-    f_sc = _load_font(size)
+    f_sc = _load_font(size, lang)
     for _ in range(12):
         bb = f_sc.getbbox(sc)
         w = bb[2] - bb[0]
         if w <= target_w * 0.74 or size <= 9:
             break
         size = max(9, int(size * (target_w * 0.74) / max(1, w)))
-        f_sc = _load_font(size)
-    f_lab = _load_font(max(7, int(size * 0.50)))
-    f_ti = _load_font(max(6, int(size * 0.42)))
-    f_hd = _load_font(max(6, int(size * 0.27)))
+        f_sc = _load_font(size, lang)
+    f_lab = _load_font(max(7, int(size * 0.50)), lang)
+    f_ti = _load_font(max(6, int(size * 0.42)), lang)
+    f_hd = _load_font(max(6, int(size * 0.27)), lang)
     handle = "@" + (_BOT_USERNAME or "lookernice_bot").lstrip("@")
 
     md = ImageDraw.Draw(Image.new("RGBA", (4, 4)))
@@ -3704,7 +3793,7 @@ def _mog_stamp(photo_bytes: bytes, score: float, tier: str, battle: dict | None 
         try:
             od = ImageDraw.Draw(overlay)
             ny_txt = _nye_chip_year()
-            ny_font = _load_font(max(10, int(min(W, H) * 0.035)))
+            ny_font = _load_font(max(10, int(min(W, H) * 0.035)), lang)
             nb = od.textbbox((0, 0), ny_txt, font=ny_font)
             nw, nh = nb[2] - nb[0], nb[3] - nb[1]
             npad = max(4, int(nh * 0.45))
@@ -3765,7 +3854,7 @@ async def cmd_king(msg: Message) -> None:
         top = await mog_db.chat_top(chat_id, days=7, limit=5)
     except Exception:  # noqa: BLE001
         log.exception("chat_top failed")
-        await msg.answer("Не смог посчитать топ чата — попробуй позже.")
+        await msg.answer(mog_i18n.t(lang, "king_error"))
         return
     if not top:
         await msg.answer(mog_i18n.t(lang, "king_empty"), parse_mode="HTML")
@@ -3870,20 +3959,20 @@ async def cmd_backup(msg: Message) -> None:
 
 @dp.message(Command("forget", "забудь"))
 async def cmd_forget(msg: Message) -> None:
-    """«Забудь меня»: баллы, история, согласие. Фото и так не хранятся."""
+    """«Забудь меня»: баллы, история, согласие, профиль (полное удаление)."""
     from game import db as mog_db
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(msg.from_user)
     try:
         gone = await mog_db.forget_user(msg.from_user.id)
     except Exception:  # noqa: BLE001
         log.exception("forget_user failed")
-        await msg.answer("Не смог стереть — напиши в поддержку из /legal.")
+        await msg.answer(mog_i18n.t(lang, "forget_fail"))
         return
+    _lang_cache.pop(msg.from_user.id, None)
     await msg.answer(
-        "🧹 Готово. Удалил записей: "
-        f"{sum(gone.values())}.\n"
-        "Фото никогда не хранились — только баллы и хеши.\n"
-        "Согласие сброшено: перед следующим фото спрошу заново.",
+        mog_i18n.t(lang, "forget_done", n=sum(gone.values())),
         parse_mode="HTML",
     )
 
@@ -3891,19 +3980,20 @@ async def cmd_forget(msg: Message) -> None:
 @dp.message(Command("legal", "privacy", "consent"))
 async def cmd_legal(msg: Message) -> None:
     """Правила и согласие на обработку данных (дублирует веб-страницу)."""
-    from game import legal as mog_legal
+    from game import i18n as mog_i18n
 
+    lang = await _lang_for(msg.from_user)
     link = (
-        f'\n\n📄 Полный текст: <a href="{PUBLIC_BASE_URL}/legal">{PUBLIC_BASE_URL}/legal</a>'
+        f'\n\n{mog_i18n.t(lang, "legal_link_lead")}'
+        f'<a href="{PUBLIC_BASE_URL}/legal?lang={lang}">{PUBLIC_BASE_URL}/legal?lang={lang}</a>'
         if PUBLIC_BASE_URL
         else ""
     )
     await msg.answer(
-        "📄 <b>Правила и согласие</b>\n\n" + mog_legal.consent_short() + link,
+        mog_i18n.t(lang, "legal_title") + "\n\n" + mog_i18n.t(lang, "consent_short") + link,
         parse_mode="HTML",
         disable_web_page_preview=True,
     )
-
 
 async def _has_consent(user_id: int) -> bool:
     """Согласие уже зафиксировано и версия политики актуальна?"""
@@ -4178,12 +4268,18 @@ def _ask_ok_fresh(msg: Message) -> bool:
     return time.time() - _ask_ok.get(key, 0.0) < _ASK_COOLDOWN
 
 
-def _ask_keyboard(token: str) -> InlineKeyboardMarkup:
+def _ask_keyboard(token: str, lang: str = "ru") -> InlineKeyboardMarkup:
+    from game import i18n as mog_i18n
+
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="👌 Оценить", callback_data=f"ask:yes:{token}"),
-                InlineKeyboardButton(text="Мимо", callback_data=f"ask:no:{token}"),
+                InlineKeyboardButton(
+                    text=mog_i18n.t(lang, "ask_btn_yes"), callback_data=f"ask:yes:{token}"
+                ),
+                InlineKeyboardButton(
+                    text=mog_i18n.t(lang, "ask_btn_no"), callback_data=f"ask:no:{token}"
+                ),
             ]
         ]
     )
@@ -4229,12 +4325,15 @@ async def _ask_wanted(msg: Message) -> bool:
 @dp.callback_query(F.data.startswith("ask:"))
 async def on_ask(cb: CallbackQuery, bot: Bot) -> None:
     """«Оценить»/«Мимо» под фото в группе."""
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(cb.from_user)
     parts = (cb.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
     token = parts[2] if len(parts) > 2 else ""
     entry = _ask_pending.get(token)
     if not entry:
-        await cb.answer("Уже неактуально — пришли фото ещё раз")
+        await cb.answer(mog_i18n.t(lang, "ask_expired"))
         try:
             await cb.message.delete()
         except Exception:  # noqa: BLE001
@@ -4242,11 +4341,11 @@ async def on_ask(cb: CallbackQuery, bot: Bot) -> None:
         return
     stored_at, raw, chat_id, user_id = entry
     if cb.from_user.id != user_id:
-        await cb.answer("Это не твоё фото 😉")
+        await cb.answer(mog_i18n.t(lang, "ask_not_yours"))
         return
     _ask_pending.pop(token, None)
     if action != "yes" or time.time() - stored_at > _ASK_TTL:
-        await cb.answer("Мимо так мимо")
+        await cb.answer(mog_i18n.t(lang, "ask_gone"))
         try:
             await cb.message.delete()
         except Exception:  # noqa: BLE001
@@ -4261,43 +4360,36 @@ async def on_ask(cb: CallbackQuery, bot: Bot) -> None:
         await cb.message.edit_reply_markup(reply_markup=None)
     except Exception:  # noqa: BLE001
         pass
-    await cb.answer("Погнали 🎰")
+    await cb.answer(mog_i18n.t(lang, "ask_go"))
     await _process_photo(cb.message, bot, raw, user=cb.from_user)
-
 
 async def _safe_process(
     msg: Message, bot: Bot, raw: bytes, *, user=None
 ) -> None:
     """Разбор не должен падать в тишину: иначе «отправил фото и ничего»."""
+    from game import i18n as mog_i18n
+
     try:
         await _process_photo(msg, bot, raw, user=user)
     except Exception:  # noqa: BLE001 — битый файл, HEIC, сбой модели
         log.exception("photo handling failed (friendly)")
         try:
-            await msg.answer(
-                "Не смог открыть эту картинку 🤷\n"
-                "Если это HEIC с iPhone — отправь как <b>фото</b> (скрепка → Фото), "
-                "а не файлом.",
-                parse_mode="HTML",
-            )
+            lang = await _lang_for(msg.from_user)
+            await msg.answer(mog_i18n.t(lang, "photo_open_err"), parse_mode="HTML")
         except Exception:  # noqa: BLE001 — чат закрыт/сообщение удалено
             pass
 
-
 async def _on_image(msg: Message, bot: Bot, raw: bytes, *, addressed: bool) -> None:
     """Единый вход для фото и картинки-файлом: и то и другое — просто фото."""
-    # 🤔 В группе сначала спрашиваем: это вообще в МОГ? Рамка + один тап.
-    # Спрашиваем ТОЛЬКО по фото с людьми: на скрин документа вопрос «оценить?»
-    # сам по себе выглядит поломкой. Сначала дешёвый локальный фильтр, потом
-    # крошечный вызов модели — так VLM не тратится на очевидные документы.
-    # Явный адрес боту (ответ/тег/вызов) — уже согласие, лишний вопрос не нужен.
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(msg.from_user)
     if not addressed and not _ask_ok_fresh(msg) and await _ask_wanted(msg):
-        # 🧾 Скрин документа отсекаем локально: ни вызова модели, ни вопроса.
         if await asyncio.to_thread(_looks_like_document, raw):
-            await msg.reply(_NO_FACE_TEXT)
+            await msg.reply(mog_i18n.t(lang, "no_face"))
             return
         if await asyncio.to_thread(_face_verdict, raw) is False:
-            await msg.reply(_NO_FACE_TEXT)
+            await msg.reply(mog_i18n.t(lang, "no_face"))
             return
         key = (msg.chat.id, msg.from_user.id)
         old_q = _ask_msg.pop(key, None)
@@ -4309,9 +4401,8 @@ async def _on_image(msg: Message, bot: Bot, raw: bytes, *, addressed: bool) -> N
         _ask_last[key] = time.time()
         token = _ask_store(raw, msg.chat.id, msg.from_user.id)
         question = await msg.reply(
-            "🎰 <b>МОГ</b> · 18+ · не соревнуемся, просто ржём.\n"
-            "Оценить это фото?",
-            reply_markup=_ask_keyboard(token),
+            mog_i18n.t(lang, "ask_question"),
+            reply_markup=_ask_keyboard(token, lang),
             parse_mode="HTML",
         )
         mid = getattr(question, "message_id", None)
@@ -4321,9 +4412,11 @@ async def _on_image(msg: Message, bot: Bot, raw: bytes, *, addressed: bool) -> N
 
     await _safe_process(msg, bot, raw)
 
-
 @dp.message(F.photo)
 async def on_photo(msg: Message, bot: Bot) -> None:
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(msg.from_user)
     # 🏟 Режим тестового турнира: не разбираем, а копим фото в сетку.
     st = _tt_get(msg.from_user.id)
     if st and st.get("stage") == "collect" and msg.chat.type == "private":
@@ -4331,33 +4424,28 @@ async def on_photo(msg: Message, bot: Bot) -> None:
         return
 
     if not TELEGRAM_TOKEN or not MODEL_API_KEY:
-        await msg.answer("⚠️ Бот не настроен: нет TELEGRAM_TOKEN или MODEL_API_KEY в .env")
+        await msg.answer(mog_i18n.t(lang, "bot_not_configured"))
         return
 
-    # 🎯 В группе фото без адреса — не повод молчать: спрашиваем один раз
-    # («это в МОГ?»). Тишина читается как «бот сломан», особенно с телефона.
     addressed = await _addressed_to_bot(msg, bot)
     if not addressed and not _ask_ok_fresh(msg) and not await _ask_wanted(msg):
         return
 
-    # 📸 Скачиваем фото до любых проверок: байты нужны и вопросу, и разбору.
     try:
-        photo = msg.photo[-1]  # самое большое разрешение
+        photo = msg.photo[-1]
         tg_file = await bot.get_file(photo.file_id)
         photo_bytes = await bot.download_file(tg_file.file_path)
         raw = photo_bytes.read()
     except Exception:  # noqa: BLE001
         log.exception("photo download failed")
-        await msg.answer("Не смог скачать фото. Отправь ещё раз 📸")
+        await msg.answer(mog_i18n.t(lang, "photo_dl_err"))
         return
 
-    # 🔞 Явное согласие перед первым фото: без нажатия кнопки фото не уходит в VLM.
     if not await _has_consent(msg.from_user.id):
         await _send_consent_prompt(msg, bot, raw)
         return
 
     await _on_image(msg, bot, raw, addressed=addressed)
-
 
 class _MsgAs:
     """Чат/сообщение как есть, но от имени нужного юзера.
@@ -4379,27 +4467,29 @@ class _MsgAs:
 @dp.message(F.document)
 async def on_document(msg: Message, bot: Bot) -> None:
     """Картинка файлом: в турнире — в сетку, в личке — обычный разбор."""
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(msg.from_user)
     doc = msg.document
     mime = (doc.mime_type or "").lower()
     st = _tt_get(msg.from_user.id)
     collecting = (
         st is not None and st.get("stage") == "collect" and msg.chat.type == "private"
     )
-    # В группе файлы не трогаем: там фото и так приходит как фото.
     if msg.chat.type != "private":
         await on_other(msg)
         return
     if not mime.startswith("image/"):
-        await msg.answer("Это не картинка. Кидай jpg/png — фото или файлом.")
+        await msg.answer(mog_i18n.t(lang, "doc_not_image"))
         return
     if (doc.file_size or 0) > 10 * 1024 * 1024:
-        await msg.answer("Файл больше 10 МБ — сожми и кидай ещё.")
+        await msg.answer(mog_i18n.t(lang, "doc_too_big"))
         return
     if collecting:
         await _tt_add_photo(msg, bot, doc.file_id)
         return
     if not TELEGRAM_TOKEN or not MODEL_API_KEY:
-        await msg.answer("⚠️ Бот не настроен: нет TELEGRAM_TOKEN или MODEL_API_KEY в .env")
+        await msg.answer(mog_i18n.t(lang, "bot_not_configured"))
         return
     try:
         tg_file = await bot.get_file(doc.file_id)
@@ -4407,13 +4497,12 @@ async def on_document(msg: Message, bot: Bot) -> None:
         raw = bio.read()
     except Exception:  # noqa: BLE001
         log.exception("document download failed")
-        await msg.answer("Не смог скачать файл. Отправь ещё раз 📸")
+        await msg.answer(mog_i18n.t(lang, "doc_dl_err"))
         return
     if not await _has_consent(msg.from_user.id):
         await _send_consent_prompt(msg, bot, raw)
         return
     await _on_image(msg, bot, raw, addressed=True)
-
 
 async def _resolve_chat_battle(msg: Message, score: float) -> dict | None:
     """Фото закрывает ждущий бой в этом чате. Возвращает табло или None.
@@ -4424,6 +4513,7 @@ async def _resolve_chat_battle(msg: Message, score: float) -> dict | None:
     from game import battles as mog_battles
     from game import db as mog_db
 
+    lang = await _lang_for(msg.from_user)
     try:
         pending = await mog_db.find_pending_battle(msg.chat.id, msg.from_user.id)
         if not pending:
@@ -4439,17 +4529,16 @@ async def _resolve_chat_battle(msg: Message, score: float) -> dict | None:
         res = await mog_battles.resolve(pending["id"], score)
         if not res.get("fresh", True):
             return None  # бой уже закрыт другим фото — молчим, чтобы не дублировать
-        view = mog_battles.view_for(res, msg.from_user.id)
+        view = mog_battles.view_for(res, msg.from_user.id, lang)
         await msg.reply(
-            mog_battles.result_text(res),
+            mog_battles.result_text(res, lang),
             parse_mode="HTML",
-            reply_markup=mog_battles.rematch_keyboard(res),
+            reply_markup=mog_battles.rematch_keyboard(res, lang),
         )
         return view
     except Exception:  # noqa: BLE001 — батл не должен ронять обычный разбор
         log.exception("battle resolve failed")
         return None
-
 
 # Повтор того же фото: отвечаем коротко и не чаще раза в минуту на чат,
 # иначе во флуде бот сам превращается в спамера.
@@ -4458,6 +4547,8 @@ _DUP_NOTICE_GAP = 60.0
 
 
 async def _dup_notice(msg: Message, seen: dict) -> None:
+    from game import i18n as mog_i18n
+
     chat_id = msg.chat.id
     now = time.time()
     if now - _dup_notice_at.get(chat_id, 0.0) < _DUP_NOTICE_GAP:
@@ -4465,18 +4556,21 @@ async def _dup_notice(msg: Message, seen: dict) -> None:
     _dup_notice_at[chat_id] = now
     if len(_dup_notice_at) > 2000:
         _dup_notice_at.clear()
+    lang = await _lang_for(msg.from_user)
     score = float(seen.get("score") or 0.0)
     tier = seen.get("tier") or ""
     try:
         await msg.reply(
-            f"📸 Это фото уже было в этом чате — его МОГ <b>{_fmt(score)}</b>"
-            f"{(' · ' + tier) if tier else ''}.\n"
-            "Повтор не пересчитываю: балл от него не меняется, карточка выше.",
+            mog_i18n.t(
+                lang,
+                "dup_notice",
+                score=_fmt(score),
+                tier=(f" · {tier}" if tier else ""),
+            ),
             parse_mode="HTML",
         )
     except Exception:  # noqa: BLE001
         log.exception("dup notice failed")
-
 
 async def _send_paywall(msg: Message, user_id: int, reason: str = "no_rolls") -> None:
     """Мягкий пейволл: бесплатные роллы кончились → паки за Stars (язык юзера)."""
@@ -4785,7 +4879,8 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
                     msg, raw, score, tier, battle=battle_view
                 )
                 await msg.answer(
-                    _friendly_error(exc) + "\nПечать твоя 👆 Кнопки ниже живут без нейронки.",
+                    _friendly_error(exc, lang)
+                    + mog_i18n.t(lang, "err_with_card_tail"),
                     reply_markup=kb,
                     parse_mode="HTML",
                 )
@@ -4793,7 +4888,7 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
                 log.exception("fallback card failed")
                 sent_card = False
         if not sent_card:
-            await msg.answer(_friendly_error(exc) + "\nПопробуй другое фото.")
+            await msg.answer(_friendly_error(exc, lang) + mog_i18n.t(lang, "err_try_other"))
             # Разбор упал и печати человек не увидел — снимаем отметку дедупа,
             # иначе повторная отправка того же фото молча уйдёт в «уже было».
             try:
@@ -4821,7 +4916,7 @@ async def cmd_report(msg: Message, bot: Bot) -> None:
         return
     owners = _owner_ids()
     if not owners:
-        await msg.answer("Контакт поддержки не настроен. Используй /forget или /legal.")
+        await msg.answer(mog_i18n.t(lang, "report_no_support"))
         return
     sender = msg.from_user.username or msg.from_user.first_name or "без ника"
     delivered = 0
@@ -4855,45 +4950,43 @@ async def on_other(msg: Message) -> None:
 @dp.callback_query(F.data == "full_roast")
 async def on_full_roast(cb: CallbackQuery, bot: Bot) -> None:
     """Кнопка 'Жёсткий разбор': полный PSL-разбор по сохранённому фото."""
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(cb.from_user)
     data = _pending_photo(cb.from_user.id)
     if not data:
-        await cb.answer("Фото устарело — кинь заново 👇", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "reroll_expired"), show_alert=True)
         return
-    await cb.answer("Готовлю жесть…")
+    await cb.answer(mog_i18n.t(lang, "thinking"))
     raw, metrics_text, _m = data
-    status = await cb.message.answer("🧠 Нейронка думает…")
+    status = await cb.message.answer(mog_i18n.t(lang, "thinking"))
     try:
-        # Полный разбор (в треде — сетевой вызов синхронный)
-        _lang = await _lang_for(cb.from_user)
         async with _VLM_SEM:
-            verdict = await asyncio.to_thread(analyze_with_vlm, raw, metrics_text, _lang)
-
-        header = ""
-        # Режем длинные ответы под лимит TG (4096)
-        chunk_size = 4000 - len(header)
-        first = True
+            verdict = await asyncio.to_thread(analyze_with_vlm, raw, metrics_text, lang)
+        chunk_size = 4000
         for i in range(0, len(verdict), chunk_size):
-            chunk = verdict[i : i + chunk_size]
-            await cb.message.answer((header if first else "") + chunk)
-            first = False
+            await cb.message.answer(verdict[i : i + chunk_size])
         await status.delete()
     except Exception as exc:  # noqa: BLE001
         log.exception("full roast failed")
-        await cb.message.answer(_friendly_error(exc) + "\nПопробуй ещё раз кнопкой.")
+        await cb.message.answer(_friendly_error(exc, lang))
         try:
             await status.delete()
-        except Exception:  # noqa: BLE001, S110
+        except Exception:  # noqa: BLE001
             pass
 
 
 @dp.callback_query(F.data == "weakspots")
 async def on_weakspots(cb: CallbackQuery, bot: Bot) -> None:
-    """Кнопка 'Слабые места': неон-рамки по зонам лица (красное/зелёное)."""
+    """Кнопка 'Слабые места': неон-рамки по зонам лица."""
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(cb.from_user)
     data = _pending_photo(cb.from_user.id)
     if not data:
-        await cb.answer("Фото устарело — кинь заново 👇", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "reroll_expired"), show_alert=True)
         return
-    await cb.answer("Рисую неон-скан…")
+    await cb.answer(mog_i18n.t(lang, "weakspots_wait"))
     raw, _metrics_text, _m = data
     try:
         from game import rolls as mog_rolls
@@ -4902,28 +4995,32 @@ async def on_weakspots(cb: CallbackQuery, bot: Bot) -> None:
         img_bytes, items = await asyncio.to_thread(annotate_weakspots, raw, stats)
         await cb.message.answer_photo(
             BufferedInputFile(img_bytes, filename="mog_spots.jpg"),
-            caption=spots_caption(items),
+            caption=spots_caption(items, lang),
             parse_mode="HTML",
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         log.exception("weakspots failed")
         await cb.message.answer(f"💥 {PUBLIC_ERROR}")
 
 
 @dp.callback_query(F.data == "metrics")
 async def on_metrics(cb: CallbackQuery, bot: Bot) -> None:
-    """Кнопка 'Замеры (тех)': сырые числа биометрии — только по запросу, под капот."""
+    """Кнопка 'Замеры (тех)': сырые числа биометрии."""
+    from game import i18n as mog_i18n
+
+    lang = await _lang_for(cb.from_user)
     data = _pending_photo(cb.from_user.id)
     if not data:
-        await cb.answer("Фото устарело — кинь заново 👇", show_alert=True)
+        await cb.answer(mog_i18n.t(lang, "reroll_expired"), show_alert=True)
         return
-    await cb.answer("Под капот…")
+    await cb.answer(mog_i18n.t(lang, "metrics_wait"))
     _raw, metrics_text, metrics = data
-    await cb.message.answer(
-        f"🧬 <b>ТЕХ-ЗАМЕРЫ</b> <i>(под капот)</i>\n{format_metrics_ui(metrics)}",
-        parse_mode="HTML",
-    )
-
+    title = {
+        "ru": "🧬 <b>ТЕХ-ЗАМЕРЫ</b> <i>(под капот)</i>",
+        "en": "🧬 <b>TECH METRICS</b> <i>(under the hood)</i>",
+        "zh": "🧬 <b>技术数据</b> <i>（内部）</i>",
+    }.get(lang, "🧬 <b>ТЕХ-ЗАМЕРЫ</b> <i>(под капот)</i>")
+    await cb.message.answer(f"{title}\n{format_metrics_ui(metrics, lang)}", parse_mode="HTML")
 
 async def main() -> None:
     if not TELEGRAM_TOKEN:
@@ -5004,11 +5101,17 @@ async def main() -> None:
         app.router.add_get("/healthz", health)
 
         # 📄 Юридическая страница: согласие на обработку ПДн / правила / 18+.
-        async def legal_page(_request: object) -> object:
+        async def legal_page(request: object) -> object:
             from game import legal as mog_legal
 
+            try:
+                _lang = str(request.query.get("lang", "ru")).lower()[:2]  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                _lang = "ru"
+            if _lang not in ("ru", "en", "zh"):
+                _lang = "ru"
             return web.Response(
-                text=mog_legal.page_html(base_url=PUBLIC_BASE_URL),
+                text=mog_legal.page_html(base_url=PUBLIC_BASE_URL, lang=_lang),
                 content_type="text/html",
             )
 

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MOG — 个人数据处理同意（18+）</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:24px 16px 64px; background:#0d0f14; color:#e7e9ee;
+         font:16px/1.6 -apple-system,Segoe UI,Roboto,Arial,sans-serif; }
+  main { max-width:760px; margin:0 auto; }
+  h1 { font-size:26px; margin:0 0 4px; }
+  h2 { font-size:18px; margin:28px 0 8px; color:#fff; }
+  .sub { color:#9aa3b2; margin:0 0 20px; }
+  .card { background:#141821; border:1px solid #232a38; border-radius:14px;
+           padding:16px 18px; margin:16px 0; }
+  .warn { border-color:#5a2a2a; background:#1c1416; }
+  ul { margin:8px 0 0; padding-left:20px; }
+  li { margin:6px 0; }
+  code { background:#0a0c10; padding:1px 6px; border-radius:6px; color:#cfe3ff; }
+  a { color:#7ab7ff; }
+  .pill { display:inline-block; background:#212a3a; border-radius:999px;
+           padding:2px 10px; font-size:13px; color:#cfe3ff; }
+  footer { color:#8b93a3; font-size:13px; margin-top:32px; }
+  .langs { float:right; font-size:13px; color:#8b93a3; }
+  .langs a { text-decoration:none; }
+  .langs a.on { color:#fff; font-weight:700; }
+</style>
+</head>
+<body>
+<main>
+  <div class="langs"><a href="../">RU</a> · <a href="./">EN</a> · <a href="../zh/" class="on">中文</a></div>
+  <h1>个人数据处理同意书</h1>
+  <p class="sub">游戏「MOG」· <span class="pill">18+</span> · 政策版本 2026-12-30 · 更新 2026-12-30</p>
+
+  <div class="card warn"><b>简要说明。</b>发送照片并点击按钮确认，即表示你同意你的面部图像和 Telegram ID <b>仅用于本游戏</b>（计算游戏「MOG」分数、对战和排行榜）。照片不会写入磁盘或保存在数据库中；分数是虚构的；仅限 18+ 用户。</div>
+
+  <h2>1. 数据处理者（运营方）</h2>
+  <p>运营方：机器人所有者 @lookernice_bot<br>数据事务联系：Telegram：@lookernice_bot — /report 或 /forget</p>
+
+  <h2>2. 我们处理哪些数据</h2>
+  <ul><li>你发送照片中的<b>面部图像</b>（可能属于生物识别个人数据）。</li><li>Telegram ID、姓名、用户名以及你在机器人中的操作（抽取、对战、购买）。</li><li>照片的技术性<b>不可逆哈希</b>——用于避免重复计算同一张图片。</li><li>同意记录和支付事件（商品、Stars 金额；支付由 Telegram 处理，我们不会收到银行卡数据）。</li></ul>
+
+  <h2>3. 处理目的</h2>
+  <p>仅用于运行游戏：计算游戏分数「MOG」、展示点评、进行对战和排行榜。分数是<b>虚构的娱乐内容</b>，<b>不是</b>医疗、心理或专业的外貌评价。</p>
+
+  <h2>4. 保存期限</h2>
+  <p>照片<b>不会写入磁盘，也不会保存在数据库中</b>：字节仅在内存中处理并删除（最多 15 分钟——用于「详细分析」和「重抽」按钮）。数据库中仅保留不可逆哈希、分数、同意记录和操作历史。数据库备份（不含照片）存储在 Cloudflare KV。你可以使用 /forget 或联系客服删除数据。</p>
+
+  <h2>5. 第三方与跨境传输</h2>
+  <p>为生成文字，照片会发送给<b>外部神经网络服务商</b>（Google、Groq、Zhipu、DashScope、OpenRouter 等）——这属于<b>跨境传输</b>。数据库和备份托管在境外服务商（Render、Cloudflare）。我们不会向广告商出售数据。</p>
+
+  <h2>6. 法律依据</h2>
+  <p>处理基于你的<b>同意</b>（俄罗斯《个人数据法》第 152-FZ 号第 6 条及第 9/11 条；GDPR 第 6(1)(a) 条，特殊类别为第 9(2)(a) 条）。同意通过首次发送照片前的按钮确认，并记录政策版本。</p>
+
+  <h2>7. 你的权利</h2>
+  <ul><li>随时撤回同意——/forget 会删除个人资料、同意记录、抽取记录、事件及相关数据。</li><li>请求访问、更正或删除你的数据。</li><li>向监管机构投诉（俄罗斯为 Roskomnadzor）。</li></ul>
+  <p>行使权利请联系：Telegram：@lookernice_bot — /report 或 /forget</p>
+
+  <h2>8. 年龄与他人照片</h2>
+  <p>本服务<b>仅限 18 岁以上人士</b>。点击按钮确认同意即表示你已满 18 岁。发送他人照片即表示你已获得对方同意；请勿发送未成年人的照片。</p>
+
+  <h2>9. 免责声明</h2>
+  <p>本游戏不是医疗、美容或其他专业服务。任何「分数」「测量」或「诊断」均为娱乐性虚构内容。</p>
+
+  <footer>
+    © MOG · 游戏「MOG」· <span class="pill">18+</span> · 政策版本 2026-12-30 · 更新 2026-12-30 · 机器人所有者 @lookernice_bot · Telegram：@lookernice_bot — /report 或 /forget
+  </footer>
+</main>
+</body>
+</html>

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MOG — personal data consent (18+)</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:24px 16px 64px; background:#0d0f14; color:#e7e9ee;
+         font:16px/1.6 -apple-system,Segoe UI,Roboto,Arial,sans-serif; }
+  main { max-width:760px; margin:0 auto; }
+  h1 { font-size:26px; margin:0 0 4px; }
+  h2 { font-size:18px; margin:28px 0 8px; color:#fff; }
+  .sub { color:#9aa3b2; margin:0 0 20px; }
+  .card { background:#141821; border:1px solid #232a38; border-radius:14px;
+           padding:16px 18px; margin:16px 0; }
+  .warn { border-color:#5a2a2a; background:#1c1416; }
+  ul { margin:8px 0 0; padding-left:20px; }
+  li { margin:6px 0; }
+  code { background:#0a0c10; padding:1px 6px; border-radius:6px; color:#cfe3ff; }
+  a { color:#7ab7ff; }
+  .pill { display:inline-block; background:#212a3a; border-radius:999px;
+           padding:2px 10px; font-size:13px; color:#cfe3ff; }
+  footer { color:#8b93a3; font-size:13px; margin-top:32px; }
+  .langs { float:right; font-size:13px; color:#8b93a3; }
+  .langs a { text-decoration:none; }
+  .langs a.on { color:#fff; font-weight:700; }
+</style>
+</head>
+<body>
+<main>
+  <div class="langs"><a href="../">RU</a> · <a href="./" class="on">EN</a> · <a href="../zh/">中文</a></div>
+  <h1>Personal Data Processing Consent</h1>
+  <p class="sub">Game “MOG” · <span class="pill">18+</span> · policy version 2026-12-30 · updated 2026-12-30</p>
+
+  <div class="card warn"><b>In short.</b> By sending a photo and confirming with the button you agree that your face image and Telegram ID are processed <b>solely for this game</b> (calculating the game “MOG” score, battles, leaderboard). Photos are not written to disk or stored in the database; the score is fictional; 18+ only.</div>
+
+  <h2>1. Who processes the data (operator)</h2>
+  <p>Operator: Bot owner @lookernice_bot<br>Data contact: Telegram: @lookernice_bot — /report or /forget</p>
+
+  <h2>2. What data we process</h2>
+  <ul><li><b>Face image</b> from the photo you send (may qualify as biometric personal data).</li><li>Telegram ID, name, username and your actions in the bot (rolls, battles, purchases).</li><li>An irreversible technical <b>hash</b> of the photo — to avoid scoring the same image twice.</li><li>Consent records and payment events (product, Stars amount; payment is processed by Telegram, card data is never sent to us).</li></ul>
+
+  <h2>3. Purpose of processing</h2>
+  <p>Only to operate the game: calculate the game score “MOG”, show the breakdown, run battles and the leaderboard. The score is <b>fictional and for entertainment</b>; it is <b>not</b> a medical, psychological or professional evaluation of appearance.</p>
+
+  <h2>4. How long we keep it</h2>
+  <p>Photos are <b>not written to disk or stored in the database</b>: bytes are processed in RAM and deleted (≤ 15 minutes — needed for the “Full breakdown” and “Reroll” buttons). The DB keeps an irreversible hash, scores, consent and action history. Database backups (without photos) are stored in Cloudflare KV. You can erase your data with /forget or via support.</p>
+
+  <h2>5. Third parties and cross-border transfer</h2>
+  <p>To generate text, the photo is sent to <b>external neural network providers</b> (Google, Groq, Zhipu, DashScope, OpenRouter and similar) — this is a <b>cross-border transfer</b>. The database and backups are hosted by foreign providers (Render, Cloudflare). We do not sell data to advertisers.</p>
+
+  <h2>6. Legal basis</h2>
+  <p>Processing is based on your <b>consent</b> (Russian Federal Law No. 152-FZ, Art. 6 and Art. 9/11; under GDPR — Art. 6(1)(a), and for special categories — Art. 9(2)(a)). Consent is confirmed by a button before your first photo and recorded with the policy version.</p>
+
+  <h2>7. Your rights</h2>
+  <ul><li>Withdraw consent at any time — /forget deletes the profile, consent, rolls, events and related records.</li><li>Request access, correction or deletion of your data.</li><li>Lodge a complaint with a supervisory authority (in Russia — Roskomnadzor).</li></ul>
+  <p>To exercise your rights contact: Telegram: @lookernice_bot — /report or /forget</p>
+
+  <h2>8. Age and other people's photos</h2>
+  <p>The service is <b>for persons 18+ only</b>. By confirming consent with the button you confirm you are 18+. By sending photos of other people you confirm you have their consent; do not send photos of minors.</p>
+
+  <h2>9. Disclaimer</h2>
+  <p>This game is not a medical, cosmetic or other professional service. Any “scores”, “measurements” or “diagnoses” are fiction for entertainment.</p>
+
+  <footer>
+    © MOG · Game “MOG” · <span class="pill">18+</span> · policy version 2026-12-30 · updated 2026-12-30 · Bot owner @lookernice_bot · Telegram: @lookernice_bot — /report or /forget
+  </footer>
+</main>
+</body>
+</html>

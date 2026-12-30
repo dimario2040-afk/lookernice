@@ -63,22 +63,22 @@ def parse_payload(payload: str) -> tuple[str | None, int | None, list[str]]:
     return None, None, []
 
 
-def validate_payload(payload: str) -> tuple[bool, str | None]:
-    """Проверка payload для pre_checkout (ok, error_message)."""
+def validate_payload(payload: str, lang: str = "ru") -> tuple[bool, str | None]:
+    """Проверка payload для pre_checkout (ok, error_message) на языке юзера."""
     product_key, user_id, extras = parse_payload(payload)
     if not product_key or not user_id:
-        return False, "Некорректный платёж."
+        return False, i18n.t(lang, "pay_err_bad")
     if product_key == "artifact":
         if len(extras) < 2:
-            return False, "Артефакт не распознан — попробуй ещё раз."
+            return False, i18n.t(lang, "pay_err_artifact")
         return True, None
     if product_key not in config.STARS_CATALOG:
-        return False, "Товар не найден — попробуй ещё раз."
+        return False, i18n.t(lang, "pay_err_not_found")
     product = config.STARS_CATALOG[product_key]
     if product.get("test_only") and not _is_owner(user_id):
-        return False, "Тестовый товар доступен только владельцу."
+        return False, i18n.t(lang, "pay_err_owner_only")
     if product.get("nye_only") and not nye.is_active():
-        return False, "Сезонный товар недоступен"
+        return False, i18n.t(lang, "pay_err_season")
     return True, None
 
 
@@ -129,17 +129,24 @@ async def send_invoice(bot: Bot, chat_id: int, product_key: str, user_id: int) -
 async def send_artifact_invoice(
     bot: Bot, chat_id: int, user_id: int, battle_id: int, item: str
 ) -> None:
-    """Счёт на артефакт для баттла (payload несёт battle_id и item)."""
+    """Счёт на артефакт для баттла (payload несёт battle_id и item), на языке юзера."""
     from . import artifacts
 
     a = artifacts.ARTIFACTS[item]
+    lang = await _user_lang(user_id)
+    name = artifacts.item_name(item, lang)
     await bot.send_invoice(
         chat_id=chat_id,
-        title=f"{a['emoji']} {a['name']}",
-        description=f"Артефакт для МОГ-баттла #{battle_id}: {a['desc']}",
+        title=f"{a['emoji']} {name}",
+        description=i18n.t(
+            lang,
+            "artifact_pay_desc",
+            id=battle_id,
+            desc=artifacts.item_desc(item, lang),
+        ),
         payload=_payload("artifact", user_id, (battle_id, item)),
         currency=CURRENCY,
-        prices=[LabeledPrice(label=a["name"], amount=int(a["stars"]))],
+        prices=[LabeledPrice(label=name, amount=int(a["stars"]))],
     )
     try:
         await db.log_event(user_id, "invoice_sent", f"artifact:{item}")

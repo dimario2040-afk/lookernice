@@ -63,13 +63,22 @@ INDEX_HTML = """<!doctype html>
 
 def main() -> None:
     os.makedirs(os.path.join(OUT, "legal"), exist_ok=True)
-    with open(os.path.join(OUT, "legal", "index.html"), "w", encoding="utf-8") as f:
-        f.write(legal.page_html(base_url=""))
+    os.makedirs(os.path.join(OUT, "legal", "en"), exist_ok=True)
+    os.makedirs(os.path.join(OUT, "legal", "zh"), exist_ok=True)
+    pages = {
+        "ru": os.path.join(OUT, "legal", "index.html"),
+        "en": os.path.join(OUT, "legal", "en", "index.html"),
+        "zh": os.path.join(OUT, "legal", "zh", "index.html"),
+    }
+    for lang, path in pages.items():
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(legal.page_html(base_url="", lang=lang, links_mode="path"))
     with open(os.path.join(OUT, "index.html"), "w", encoding="utf-8") as f:
         f.write(INDEX_HTML.format(bot=BOT_URL))
     print("netlify static built ->", OUT)
     print("  ", os.path.join(OUT, "index.html"))
-    print("  ", os.path.join(OUT, "legal", "index.html"))
+    for path in pages.values():
+        print("  ", path)
 
 
 if __name__ == "__main__":

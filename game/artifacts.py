@@ -7,15 +7,18 @@
     → гонка вооружений → повторные покупки.
   • 1 бесплатный артефакт в день — чтобы F2P попробовали механику.
   • Работает ТОЛЬКО в баттлах, не в соло-ролле (баттл = момент продажи).
+  • Названия/описания локализованы (RU / EN / 中文) через game.i18n.
 """
 from __future__ import annotations
 
 from html import escape
 
+from . import i18n
+
 BOOST_CAP = 0.5  # максимум суммарного буста за один бой
 FREE_PER_DAY = 1  # сколько бесплатных артефактов в день
 
-# Каталог. stars — цена в Telegram Stars.
+# Каталог. stars — цена в Telegram Stars. name/desc — русские дефолты (fallback).
 ARTIFACTS: dict[str, dict] = {
     "lift": {
         "name": "Лифтинг-скотч",
@@ -54,6 +57,24 @@ ARTIFACTS: dict[str, dict] = {
         "counter": True,
     },
 }
+
+
+def item_name(key: str, lang: str = "ru") -> str:
+    a = ARTIFACTS.get(key) or {}
+    if not a:
+        return key
+    k = f"art_name_{key}"
+    val = i18n.t(lang, k)
+    return a.get("name", key) if val == k else val
+
+
+def item_desc(key: str, lang: str = "ru") -> str:
+    a = ARTIFACTS.get(key) or {}
+    if not a:
+        return ""
+    k = f"art_desc_{key}"
+    val = i18n.t(lang, k)
+    return a.get("desc", "") if val == k else val
 
 
 def _esc(s: str) -> str:
@@ -109,42 +130,56 @@ def compute(entries: list[dict]) -> dict[int, dict]:
     return out
 
 
-def _items_line(items: list[str]) -> str:
+def _items_line(items: list[str], lang: str = "ru") -> str:
     parts = [
-        f"{ARTIFACTS[k]['emoji']} {ARTIFACTS[k]['name']}"
+        f"{ARTIFACTS[k]['emoji']} {item_name(k, lang)}"
         for k in items
         if k in ARTIFACTS
     ]
     return ", ".join(parts)
 
 
-def result_line(name: str, comp: dict) -> str:
+def result_line(name: str, comp: dict, lang: str = "ru") -> str:
     """Одна строка про буст игрока для итогового табло (или '')."""
     bits = []
     if comp.get("boost", 0) > 0:
-        bits.append(f"⚡ +{comp['boost']:.3f} буст ({_items_line(comp['items'])})")
+        bits.append(
+            i18n.t(
+                lang,
+                "art_boost_line",
+                boost=f"{comp['boost']:.3f}",
+                items=_items_line(comp["items"], lang),
+            )
+        )
     if comp.get("counters_used"):
-        bits.append(f"🧿 Анти-сглаз снял {comp['counters_used']} артефакт(ов)")
+        bits.append(i18n.t(lang, "art_counter_line", n=comp["counters_used"]))
     if not bits:
         return ""
     return f"   <i>{_esc(name)}: " + " · ".join(bits) + "</i>"
 
 
-def shop_text(battle_id: int, my_items: list[str], opp_items: list[str]) -> str:
+def shop_text(
+    battle_id: int,
+    my_items: list[str],
+    opp_items: list[str],
+    lang: str = "ru",
+) -> str:
     """Текст магазина артефактов для дуэли."""
-    mine = _items_line(my_items) or "пусто"
-    theirs = _items_line(opp_items) or "пусто"
+    empty = i18n.t(lang, "art_empty")
+    mine = _items_line(my_items, lang) or empty
+    theirs = _items_line(opp_items, lang) or empty
     return (
-        f"🎒 <b>АРТЕФАКТЫ · МОГ-БАТТЛ #{battle_id}</b>\n\n"
-        f"Твоё: {mine}\n"
-        f"У соперника: {theirs}\n\n"
-        f"Бусты суммируются до <b>+{BOOST_CAP:.2f}</b> за бой. "
-        "🧿 снимает сильнейший артефакт соперника.\n"
-        "<i>Трать Stars — на реванш и ржу. Балл честный: кап и всё видно.</i>"
+        i18n.t(lang, "art_shop_title", id=battle_id)
+        + "\n\n"
+        + i18n.t(lang, "art_shop_yours", items=mine)
+        + "\n"
+        + i18n.t(lang, "art_shop_opp", items=theirs)
+        + "\n\n"
+        + i18n.t(lang, "art_shop_rules", cap=f"{BOOST_CAP:.2f}")
     )
 
 
-def shop_keyboard(battle_id: int, my_items: list[str]):
+def shop_keyboard(battle_id: int, my_items: list[str], lang: str = "ru"):
     """Клавиатура магазина: купить артефакт / взять бесплатный."""
     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -155,7 +190,7 @@ def shop_keyboard(battle_id: int, my_items: list[str]):
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"{a['emoji']} {a['name']} — {a['stars']}⭐{suffix}",
+                    text=f"{a['emoji']} {item_name(key, lang)} — {a['stars']}⭐{suffix}",
                     callback_data=f"art_buy:{battle_id}:{key}",
                 )
             ]
@@ -163,7 +198,7 @@ def shop_keyboard(battle_id: int, my_items: list[str]):
     rows.append(
         [
             InlineKeyboardButton(
-                text="🎁 Бесплатный артефакт (1/день)",
+                text=i18n.t(lang, "art_btn_free"),
                 callback_data=f"art_free:{battle_id}",
             )
         ]
