@@ -647,6 +647,16 @@ async def forget_photo(chat_id: int, phash: str) -> None:
     await _db.commit()
 
 
+async def set_seen_score(chat_id: int, phash: str, score: float, tier: str) -> None:
+    """Обновляет балл/тир в дедупе (например, после применения крит-токена)."""
+    assert _db is not None
+    await _db.execute(
+        "UPDATE seen_photos SET score=?, tier=? WHERE chat_id=? AND phash=?",
+        (score, tier, chat_id, phash),
+    )
+    await _db.commit()
+
+
 async def claim_payment(payload: str) -> bool:
     """True — платёж видим впервые. False — это повторная доставка того же платежа.
 

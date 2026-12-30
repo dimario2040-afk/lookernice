@@ -112,22 +112,43 @@ def test_snapshot_now_uploads_bytes(tmp_path, monkeypatch):
     _make_db(db, "Carol")
     monkeypatch.setattr(config, "DB_PATH", str(db))
 
-    captured = {}
+    calls = []
 
     async def fake_put(data, key=None):
-        captured["data"] = data
-        captured["key"] = key
+        calls.append((data, key))
 
     monkeypatch.setattr(backup, "kv_put", fake_put)
     backup._state["last_ok"] = 0.0
     backup._state["last_err"] = ""
+    backup._state["last_hash"] = ""
     res = asyncio.run(backup.snapshot_now("test"))
     assert res["ok"] is True
-    assert captured["key"] == "unit-test-key.gz"
-    raw = gzip.decompress(captured["data"])
+    assert len(calls) == 1
+    data1, key1 = calls[-1]
+    assert key1 == "unit-test-key.gz"
+    raw = gzip.decompress(data1)
     assert raw.startswith(b"SQLite format 3\x00")
-    assert backup.status()["last_size"] == len(captured["data"])
+    assert backup.status()["last_size"] == len(data1)
     assert backup.status()["last_err"] == ""
+
+    # Та же база — повторно в KV не пишем (экономим лимит 1000 записей/сутки).
+    res2 = asyncio.run(backup.snapshot_now("again"))
+    assert res2["ok"] is True and res2.get("unchanged") is True
+    assert len(calls) == 1
+
+    # Данные изменились — снова пишем.
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO users (id, first_name) VALUES (2, 'Dave')")
+    con.commit()
+    con.close()
+    res3 = asyncio.run(backup.snapshot_now("changed"))
+    assert res3["ok"] is True and not res3.get("unchanged")
+    assert len(calls) == 2
+
+    # Ручной /backup (force=True) пишет даже без изменений.
+    res4 = asyncio.run(backup.snapshot_now("manual", force=True))
+    assert res4["ok"] is True and not res4.get("unchanged")
+    assert len(calls) == 3
 
 
 def test_disabled_locally_without_flag(tmp_path, monkeypatch):

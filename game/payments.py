@@ -174,4 +174,7 @@ def grant_text(product: dict) -> str:
     if product.get("crit"):
         bits.append(f"+{product['crit']} крит-токен(ов)")
     tail = ", ".join(bits) if bits else "спасибо!"
-    return f"Начислено: {tail}. Открывай MOG 🎰"
+    msg = f"Начислено: {tail}. Открывай MOG 🎰"
+    if product.get("crit"):
+        msg += "\n💎 Крит-токен применится автоматически к следующему новому фото в чате."
+    return msg

@@ -34,6 +34,8 @@ from aiogram import BaseMiddleware, Bot, Dispatcher, F
 
 # Бейдж сборки: виден в /healthz, чтобы проверять прод без догадок.
 APP_VERSION = "2026-10-23c-diag"
+# Ограничиваем одновременные вызовы VLM, чтобы вирусный пик не выжигал квоту 429.
+_VLM_SEM = asyncio.Semaphore(max(1, int(os.getenv("MOG_VLM_CONCURRENCY", "4") or "4")))
 from aiogram.filters import Command
 from aiogram.types import (
     BufferedInputFile,
@@ -1227,6 +1229,12 @@ async def _current_score(user_id: int) -> float:
 
     pending = _pending_photo(user_id)
     if pending:
+        try:
+            last = await mog_db.last_roll(user_id)
+            if last and last.get("score"):
+                return float(last["score"])
+        except Exception:  # noqa: BLE001 — фолбэк на детерминированную базу
+            log.exception("current_score last_roll failed")
         return float(_mog_score_tier(pending[0])[0])
     best = await mog_db.get_best_roll(user_id)
     return float(best["score"]) if best and best["score"] else 0.0
@@ -3542,7 +3550,7 @@ async def cmd_backup(msg: Message) -> None:
         return
     from game import backup as mog_backup
 
-    res = await mog_backup.snapshot_now("manual")
+    res = await mog_backup.snapshot_now("manual", force=True)
     if res.get("ok"):
         await msg.answer(
             f"💾 Снапшот готов: <b>{res['size'] / 1024:.1f} КБ</b>",
@@ -4243,6 +4251,7 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
     kb = await _card_keyboard_for(msg.from_user.id)
     battle_view: dict | None = None
     charged = False
+    crit_used = False
     try:
         # 1. Локальная биометрия (в треде, чтобы не блочить loop).
         # В лайт-режиме хостинга её нет — сразу идём к нейронке по фото.
@@ -4263,7 +4272,8 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
 
         # 2. Первый слой: разбор простыми словами + проверка «есть ли лицо»
         #    одним и тем же вызовом (отдельный классификатор удвоил бы квоту).
-        simple, face_ok = await asyncio.to_thread(analyze_simple, raw, metrics_text)
+        async with _VLM_SEM:
+            simple, face_ok = await asyncio.to_thread(analyze_simple, raw, metrics_text)
 
         # 🙈 Нет лица — не МОГаем. Скрин документа, кот или пейзаж в чате не
         # должны превращаться в «разбор внешности»: это выглядит поломкой.
@@ -4297,6 +4307,19 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
                 return
             charged = True
 
+        # 💎 Крит-токен: гарантированный Mythic на этом фото (расходуется 1 шт.).
+        try:
+            if await mog_db.use_crit_token(msg.from_user.id):
+                crit_used = True
+                _crit = mog_rolls.roll(raw, force_crit=True)
+                score, tier = _crit["score"], _crit["tier"]
+                try:
+                    await mog_db.set_seen_score(msg.chat.id, phash, score, tier)
+                except Exception:  # noqa: BLE001
+                    log.exception("seen score update failed")
+        except Exception:  # noqa: BLE001 — токен не должен ломать разбор
+            log.exception("crit token apply failed")
+
         battle_view = await _resolve_chat_battle(msg, score)
 
         # Запоминаем контекст для кнопки "подробный разбор"
@@ -4321,6 +4344,9 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
                 )
         except Exception:  # noqa: BLE001 — предсказание не должно ломать разбор
             log.exception("nye prediction failed")
+
+        if crit_used:
+            mog_line += "\n💎 <b>Крит-токен использован:</b> гарантированный Mythic!"
 
         # 💾 Сохраняем ролл в БД. Без этого арена и дуэли «не видят» фото:
         # get_best_roll() возвращает пустоту, и вход в игру ругается «сначала фото».
@@ -4360,6 +4386,9 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
         if raw:
             try:
                 score, tier = _mog_score_tier(raw)
+                if crit_used:
+                    _crit_fb = mog_rolls.roll(raw, force_crit=True)
+                    score, tier = _crit_fb["score"], _crit_fb["tier"]
                 if not charged:
                     if not await _consume_roll(msg.from_user.id):
                         try:
@@ -4424,7 +4453,8 @@ async def on_full_roast(cb: CallbackQuery, bot: Bot) -> None:
     status = await cb.message.answer("🧠 Нейронка думает…")
     try:
         # Полный разбор (в треде — сетевой вызов синхронный)
-        verdict = await asyncio.to_thread(analyze_with_vlm, raw, metrics_text)
+        async with _VLM_SEM:
+            verdict = await asyncio.to_thread(analyze_with_vlm, raw, metrics_text)
 
         header = ""
         # Режем длинные ответы под лимит TG (4096)

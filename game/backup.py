@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -39,6 +40,8 @@ _state: dict = {
     "busy": False,
     "restore": None,
     "started": False,
+    "last_hash": "",
+    "skipped": 0,
 }
 _trigger: asyncio.Event | None = None
 _task: asyncio.Task | None = None
@@ -226,8 +229,8 @@ def _restore_atomic(db_path: str, raw: bytes) -> None:
 # ------------------------------------------------------------------ публичное
 
 
-async def snapshot_now(reason: str = "auto") -> dict:
-    """Сделать снапшот текущей БД и отправить в KV."""
+async def snapshot_now(reason: str = "auto", force: bool = False) -> dict:
+    """Сделать снапшот текущей БД и отправить в KV (unchanged не пишем, экономим лимит)."""
     if not enabled():
         return {"ok": False, "skipped": "disabled"}
     if _state["busy"]:
@@ -239,7 +242,17 @@ async def snapshot_now(reason: str = "auto") -> dict:
     started = time.time()
     try:
         data = await asyncio.to_thread(_make_snapshot_bytes, db_path)
+        digest = hashlib.sha256(data).hexdigest()
+        if not force and _state.get("last_hash") == digest:
+            _state["last_ok"] = time.time()
+            _state["last_size"] = len(data)
+            _state["last_duration"] = round(time.time() - started, 2)
+            _state["last_err"] = ""
+            _state["skipped"] = int(_state.get("skipped") or 0) + 1
+            log.debug("snapshot unchanged (%s) — KV не пишем", reason)
+            return {"ok": True, "unchanged": True, "size": len(data), "ts": _state["last_ok"]}
         await kv_put(data, _key())
+        _state["last_hash"] = digest
         _state["last_ok"] = time.time()
         _state["last_size"] = len(data)
         _state["last_duration"] = round(time.time() - started, 2)
@@ -345,4 +358,5 @@ def status() -> dict:
         "restore": _state.get("restore"),
         "loop": bool(_state.get("started")),
         "interval": _interval(),
+        "skipped": int(_state.get("skipped") or 0),
     }
