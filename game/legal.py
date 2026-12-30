@@ -24,13 +24,14 @@ POLICY_VERSION = "2026-12-30"
 
 
 def _operator() -> str:
-    return os.environ.get(
-        "LEGAL_OPERATOR", "Владелец бота @lookernice_bot (укажи юр. лицо/ИП)"
-    )
+    return os.environ.get("LEGAL_OPERATOR", "Владелец бота @lookernice_bot")
 
 
 def _contact() -> str:
-    return os.environ.get("LEGAL_CONTACT", "укажи e-mail/контакт поддержки")
+    return os.environ.get(
+        "LEGAL_CONTACT",
+        "Telegram: @lookernice_bot (обращения по данным и удалению)",
+    )
 
 
 def _e(s: str) -> str:
