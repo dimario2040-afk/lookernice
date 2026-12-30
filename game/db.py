@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS rolls (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id    INTEGER NOT NULL,
+    chat_id    INTEGER NOT NULL DEFAULT 0,
     score      REAL    NOT NULL,
     tier       TEXT    NOT NULL,
     crit       INTEGER NOT NULL DEFAULT 0,
@@ -194,6 +195,15 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_name ON events(name, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_id);
+
+-- 🎁 Ежедневные бонусы за действия (например, сторис-карточка +1 ролл).
+CREATE TABLE IF NOT EXISTS daily_bonus (
+    user_id    INTEGER NOT NULL,
+    kind       TEXT    NOT NULL,
+    day        TEXT    NOT NULL,
+    created_at TEXT    NOT NULL DEFAULT '',
+    PRIMARY KEY (user_id, kind, day)
+);
 """
 
 
@@ -226,6 +236,14 @@ async def init_db() -> None:
             await _db.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
         except Exception:  # noqa: BLE001 — колонка уже есть
             pass
+    try:
+        await _db.execute("ALTER TABLE rolls ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 0")
+    except Exception:  # noqa: BLE001 — колонка уже есть
+        pass
+    try:
+        await _db.execute("CREATE INDEX IF NOT EXISTS idx_rolls_chat ON rolls(chat_id, score DESC)")
+    except Exception:  # noqa: BLE001
+        pass
     await _db.commit()
 
 
@@ -447,6 +465,7 @@ _EVENT_NAMES = (
     "ref_award_capped",
     "roll",
     "story_card",
+    "story_bonus",
     "paywall_view",
     "invoice_sent",
     "paid",
@@ -533,13 +552,14 @@ async def growth_stats() -> dict:
     return {"today": today, "all": total}
 
 
-async def add_roll(user_id: int, result: dict) -> int:
+async def add_roll(user_id: int, result: dict, chat_id: int = 0) -> int:
     assert _db is not None
     cur = await _db.execute(
-        "INSERT INTO rolls (user_id, score, tier, crit, failed, stats_json, roast,"
-        " photo_hash, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO rolls (user_id, chat_id, score, tier, crit, failed, stats_json, roast,"
+        " photo_hash, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
         (
             user_id,
+            int(chat_id or 0),
             result["score"],
             result["tier"],
             int(bool(result["crit"])),
@@ -796,6 +816,55 @@ async def source_funnel(limit: int = 30) -> list[dict]:
     return out[:limit]
 
 
+async def grant_daily_bonus(user_id: int, kind: str = "story") -> bool:
+    """+1 бонусный ролл раз в день за действие (например, сторис-карточку)."""
+    assert _db is not None
+    await get_or_create_user(user_id)
+    today = _today()
+    cur = await _db.execute(
+        "INSERT OR IGNORE INTO daily_bonus (user_id, kind, day, created_at) VALUES (?,?,?,?)",
+        (int(user_id), str(kind)[:32], today, _now()),
+    )
+    if cur.rowcount <= 0:
+        await _db.commit()
+        return False
+    await _db.execute(
+        "UPDATE users SET bonus_rolls=bonus_rolls+1 WHERE id=?", (int(user_id),)
+    )
+    await _db.commit()
+    return True
+
+
+async def chat_top(chat_id: int, days: int = 7, limit: int = 5) -> list[dict]:
+    """Топ участников чата по лучшему МОГ-роллу (за days дней; days=0 — всё время)."""
+    assert _db is not None
+    where = "r.chat_id=?"
+    params: list = [int(chat_id)]
+    if days and int(days) > 0:
+        since = (
+            datetime.now(timezone.utc) - timedelta(days=int(days))
+        ).isoformat(timespec="seconds")
+        where += " AND r.created_at>=?"
+        params.append(since)
+    params.append(int(limit))
+    cur = await _db.execute(
+        "SELECT r.user_id AS user_id, MAX(r.score) AS best, COUNT(*) AS rolls,"
+        " COALESCE(NULLIF(u.username,''), NULLIF(u.first_name,''), 'Игрок') AS name,"
+        " u.username AS username"
+        " FROM rolls r LEFT JOIN users u ON u.id = r.user_id"
+        f" WHERE {where} GROUP BY r.user_id ORDER BY best DESC, rolls DESC LIMIT ?",
+        tuple(params),
+    )
+    out: list[dict] = []
+    for r in await cur.fetchall():
+        row = dict(r)
+        row["user_id"] = int(row["user_id"])
+        row["best"] = float(row["best"] or 0)
+        row["rolls"] = int(row["rolls"] or 0)
+        out.append(row)
+    return out
+
+
 async def forget_user(user_id: int) -> dict[str, int]:
     """«Забудь меня»: удаляет профиль, согласие, роллы, события и связанные записи.
 
@@ -824,6 +893,7 @@ async def forget_user(user_id: int) -> dict[str, int]:
                (user_id, user_id))
     await _del("artifact_free", "DELETE FROM artifact_free WHERE user_id=?", (user_id,))
     await _del("seen_photos", "DELETE FROM seen_photos WHERE chat_id=?", (user_id,))
+    await _del("daily_bonus", "DELETE FROM daily_bonus WHERE user_id=?", (user_id,))
     await _del("arena_players", "DELETE FROM arena_players WHERE user_id=?", (user_id,))
     await _del("arenas", "DELETE FROM arenas WHERE host_id=?", (user_id,))
     await _del("battle_artifacts",

@@ -1114,7 +1114,7 @@ def _card_keyboard(
         [InlineKeyboardButton(text=reroll_label, callback_data="reroll")],
         [InlineKeyboardButton(text=studio_label, callback_data="studio")],
         [InlineKeyboardButton(text="🎁 Подарить", callback_data="gift")],
-        [InlineKeyboardButton(text="🖼 Карточка в сторис", callback_data="card:make")],
+        [InlineKeyboardButton(text="🖼 Карточка в сторис (+1 ролл)", callback_data="card:make")],
         [InlineKeyboardButton(text="📊 Подробный разбор", callback_data="full_roast")],
         [InlineKeyboardButton(text="🎯 Слабые места (неон)", callback_data="weakspots")],
         [InlineKeyboardButton(text="🧬 Замеры (тех)", callback_data="metrics")],
@@ -1581,6 +1581,32 @@ async def _arena_refresh(bot: Bot, arena_id: int) -> None:
         log.exception("arena refresh failed")
 
 
+_king_last_at: dict[int, float] = {}
+
+
+async def _announce_new_king(msg: Message, score: float, tier: str, prev_king: dict) -> None:
+    """Публичный анонс в группе: кто-то побил МОГ-рекорд чата."""
+    chat_id = int(getattr(getattr(msg, "chat", None), "id", 0) or 0)
+    now = time.time()
+    if now - _king_last_at.get(chat_id, 0.0) < 30:
+        return
+    _king_last_at[chat_id] = now
+    u = msg.from_user
+    name = f"@{u.username}" if getattr(u, "username", "") else (getattr(u, "first_name", "") or "Игрок")
+    prev_uid = int(prev_king.get("user_id") or 0)
+    prev_uname = (prev_king.get("username") or "").strip()
+    prev_name = f"@{prev_uname}" if prev_uname else str(prev_king.get("name") or "прошлый король")
+    if prev_uid == getattr(u, "id", 0):
+        head = f"👑 <b>Новый рекорд чата!</b> {_esc(name)} — <b>{_fmt(score)} · {tier}</b>"
+    else:
+        head = f"👑 <b>Новый король МОГа в чате!</b>\n{_esc(name)} — <b>{_fmt(score)} · {tier}</b>"
+    await msg.answer(
+        f"{head}\nБыло: {_esc(prev_name)} — {_fmt(float(prev_king.get('best') or 0))}.\n"
+        "Кто сможет побить? Кинь фото или /mog @друг 😈",
+        parse_mode="HTML",
+    )
+
+
 async def _persist_roll(msg: Message, raw: bytes, score: float, tier: str) -> None:
     """Пишет ролл в БД: без этого арена/дуэли считают, что фото не было.
 
@@ -1601,7 +1627,27 @@ async def _persist_roll(msg: Message, raw: bytes, score: float, tier: str) -> No
         result["tier"] = tier
         result["crit"] = tier == "Mythic"
         result["failed"] = False
-        await mog_db.add_roll(msg.from_user.id, result)
+        chat_id = int(getattr(getattr(msg, "chat", None), "id", 0) or 0)
+        chat_type = str(getattr(getattr(msg, "chat", None), "type", "") or "")
+        prev_king = None
+        if chat_type in ("group", "supergroup") and chat_id:
+            try:
+                _top = await mog_db.chat_top(chat_id, days=0, limit=1)
+                prev_king = _top[0] if _top else None
+            except Exception:  # noqa: BLE001 — лидерборд не должен ронять ролл
+                log.exception("chat_top before roll failed")
+        await mog_db.add_roll(msg.from_user.id, result, chat_id)
+        if (
+            chat_type in ("group", "supergroup")
+            and chat_id
+            and prev_king
+            and float(prev_king.get("best") or 0) > 0
+            and float(score) > float(prev_king.get("best") or 0)
+        ):
+            try:
+                await _announce_new_king(msg, score, tier, prev_king)
+            except Exception:  # noqa: BLE001 — анонс не должен ломать разбор
+                log.exception("king announce failed")
     except Exception:  # noqa: BLE001 — история роллов не должна ронять разбор
         log.exception("add_roll failed")
         return
@@ -2433,7 +2479,8 @@ async def _do_reroll(msg: Message, user_id: int) -> None:
     r = mog_rolls.roll(raw, spin=max(1, spins))
     score, tier = r["score"], r["tier"]
     try:
-        await mog_db.add_roll(user_id, r)
+        _chat_id = int(getattr(getattr(msg, "chat", None), "id", 0) or 0)
+        await mog_db.add_roll(user_id, r, _chat_id)
     except Exception:  # noqa: BLE001 — карточку всё равно отдаём
         log.exception("reroll persist failed")
     arrow = "📈" if score > prev else ("📉" if score < prev else "➡️")
@@ -3179,17 +3226,29 @@ async def _send_story_card(msg: Message, user) -> bool:
             ],
         ]
     )
+    story_bonus = False
+    try:
+        story_bonus = await mog_db.grant_daily_bonus(user.id, "story")
+    except Exception:  # noqa: BLE001 — бонус не должен ломать карточку
+        log.exception("story bonus failed")
+    bonus_line = (
+        "\n🎁 <b>+1 бонусный ролл</b> за карточку в сторис — уже на счету!"
+        if story_bonus
+        else ""
+    )
     await msg.answer_photo(
         BufferedInputFile(card, filename="mog_story.jpg"),
         caption=(
             f"🖼 <b>МОГ {_fmt(score)} · {tier}</b>\n"
-            "1080×1920 — ровно под сторис. Сохрани и выложи."
+            "1080×1920 — ровно под сторис. Сохрани и выложи." + bonus_line
         ),
         parse_mode="HTML",
         reply_markup=kb,
     )
     try:
         await mog_db.log_event(user.id, "story_card", tier)
+        if story_bonus:
+            await mog_db.log_event(user.id, "story_bonus", tier)
     except Exception:  # noqa: BLE001 — аналитика не должна ломать карточку
         log.exception("story event failed")
     return True
@@ -3576,6 +3635,36 @@ async def _owner_gate(msg: Message) -> bool:
     return False
 
 
+@dp.message(Command("king", "top", "король"))
+async def cmd_king(msg: Message) -> None:
+    """👑 Топ чата по лучшему МОГу за 7 дней."""
+    from game import db as mog_db
+
+    chat_id = int(getattr(msg.chat, "id", 0) or 0)
+    try:
+        top = await mog_db.chat_top(chat_id, days=7, limit=5)
+    except Exception:  # noqa: BLE001
+        log.exception("chat_top failed")
+        await msg.answer("Не смог посчитать топ чата — попробуй позже.")
+        return
+    if not top:
+        await msg.answer(
+            "👑 <b>Король МОГа</b>\nЗа последние 7 дней в этом чате ещё нет замеров.\n"
+            "Кинь фото — или вызови друга: /mog @друг",
+            parse_mode="HTML",
+        )
+        return
+    medals = {0: "🥇", 1: "🥈", 2: "🥉"}
+    lines = ["👑 <b>Король МОГа — топ чата за 7 дней</b>", ""]
+    for i, row in enumerate(top):
+        uname = (row.get("username") or "").strip()
+        name = f"@{uname}" if uname else str(row.get("name") or "Игрок")
+        mark = medals.get(i, f"{i + 1}.")
+        lines.append(f"{mark} {_esc(name)} — <b>{_fmt(float(row['best']))}</b> ({int(row['rolls'])} ролл.)")
+    lines.append("\nОбогнать? Кинь фото или /mog @друг 😈")
+    await msg.answer("\n".join(lines), parse_mode="HTML")
+
+
 @dp.message(Command("src", "sources"))
 async def cmd_src(msg: Message) -> None:
     """Воронка по меткам ?start=s_<src>: пришли → ролл → оплата → ⭐. Только владельцу."""
@@ -3610,7 +3699,7 @@ def _growth_block(b: dict) -> str:
         f"👥 новых: <b>{b['new_users']}</b> · 🎬 стартов: {b['starts']}\n"
         f"🎲 роллов: <b>{b['rolls']}</b> · 🔥 активных: {b['active_users']}\n"
         f"🔗 реф-стартов: {b['ref_start']} · ✅ реф-начислений: {b['ref_award']}\n"
-        f"🖼 сторис: {b['story_card']} · 👀 пейволл: {b['paywall_view']}\n"
+        f"🖼 сторис: {b['story_card']} (🎁+{b.get('story_bonus', 0)}) · 👀 пейволл: {b['paywall_view']}\n"
         f"🧾 счетов: {b['invoice_sent']} · 💰 оплат: <b>{b['paid']}</b> "
         f"({b['payers']} чел., {b['stars']} ⭐)"
     )
