@@ -839,7 +839,7 @@ _ARENA_PENDING_TTL = 15 * 60
 async def cmd_start(msg: Message, bot: Bot) -> None:
     from game import growth as mog_growth
 
-    # ?? Deep-link ?????: /start duel_<???> ? ????? ?????????? ?????, ??? ???????????.
+    # ⚔️ Deep-link вызов: /start duel_<код> — сразу показываем вызов, без приветствия.
     parts = (msg.text or "").split(maxsplit=1)
     payload = parts[1].strip() if len(parts) > 1 else ""
     parsed = mog_growth.parse_start(payload)
@@ -863,10 +863,10 @@ async def cmd_start(msg: Message, bot: Bot) -> None:
             if res == "ok":
                 await mog_db.log_event(msg.from_user.id, "ref_start", str(parsed["ref_id"]))
                 ref_note = (
-                    "\n\n?? <b>+1 ???? ?? ???????????</b> ??? ???????? ? "
-                    "?????? ???? ? ?????? ???? ???."
+                    "\n\n🎁 <b>+1 ролл за приглашение</b> уже начислен — "
+                    "пришли фото и забери свой МОГ."
                 )
-        except Exception:  # noqa: BLE001 ? ???-????? ?? ?????? ?????? ?????
+        except Exception:  # noqa: BLE001 — реф-метка не должна ломать старт
             log.exception("referral start failed")
         src = ("ref_" + parsed["src"]) if parsed["src"] else "ref"
     elif parsed["kind"] == "src":
@@ -878,25 +878,25 @@ async def cmd_start(msg: Message, bot: Bot) -> None:
         if src:
             await mog_db.add_start(msg.from_user.id, src)
         await mog_db.log_event(msg.from_user.id, "start", src or "direct")
-    except Exception:  # noqa: BLE001 ? ????? ?? ?????? ?????? ???????????
+    except Exception:  # noqa: BLE001 — метка не должна ломать приветствие
         log.exception("start source failed")
 
     welcome = (
-        "?? <b>MOG ? ????? ???? ????.</b>\n\n"
-        "?? ???? ???? (??????? ? ?????? ??? ??????): ????? ???????? "
-        "? <b>???-??????</b>, ????? ? ??????? ?????????.\n"
-        "?? ???? ?? ????? ? ?????? ???? ? ???.\n\n"
-        "?? <code>/mog @????</code> ? ????????? ???? ? ????.\n"
-        "?? 3 ?????????? ????? ? ????.\n\n"
-        "?? 18+ ? ???? ??????????, ??? ?? ?????? ?????????. "
-        "??????? ? /legal, ??????? ? /forget."
+        "💀 <b>MOG — узнай свой балл.</b>\n\n"
+        "📸 Кинь фото (скрепка → «Фото» или файлом): верну карточку "
+        "с <b>МОГ-баллом</b>, тиром и жёстким вердиктом.\n"
+        "🔒 Фото не храню — только балл и хэш.\n\n"
+        "⚔️ <code>/mog @друг</code> — публичный батл в чате.\n"
+        "🎰 3 бесплатных ролла в день.\n\n"
+        "🔞 18+ · балл выдуманный, это не оценка внешности. "
+        "Правила — /legal, стереть — /forget."
         + ref_note
     )
-    # ?? ???????? ??????????????? ?? ????? ?????????????: ?????? ???, ???????
-    # ??????? ????? (????? ??? ????, ? ?? ????????).
+    # 🔞 Согласие подразумевается по факту использования: кнопки нет, отметка
+    # пишется молча (нужна как след, а не шлагбаум).
     try:
         await _ensure_consent(msg, bot)
-    except Exception:  # noqa: BLE001 ? ??????? ?? ?????? ?????? ???????????
+    except Exception:  # noqa: BLE001 — отметка не должна ломать приветствие
         log.exception("implied consent failed")
 
     bot_name = await _bot_username(bot) or "lookernice_bot"
@@ -906,22 +906,22 @@ async def cmd_start(msg: Message, bot: Bot) -> None:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="?? ??????? ?????",
-                    url=mog_growth.share_url(ref_url, "????? ???? ??? ??"),
+                    text="🔍 Проверь друга",
+                    url=mog_growth.share_url(ref_url, "Узнай свой МОГ 👇"),
                 )
             ]
         )
-    except Exception:  # noqa: BLE001 ? ?????? ??????? ?????????????
+    except Exception:  # noqa: BLE001 — кнопка шеринга необязательна
         pass
     rows.append(
         [
             InlineKeyboardButton(
-                text="? ???????? ? ???",
+                text="➕ Добавить в чат",
                 url=f"https://t.me/{bot_name}?startgroup=s_chat",
             )
         ]
     )
-    rows.append([InlineKeyboardButton(text="?? ???????? ??????", callback_data="tt:new")])
+    rows.append([InlineKeyboardButton(text="🏟 Тестовый турнир", callback_data="tt:new")])
     await msg.answer(
         welcome, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
     )
@@ -1077,25 +1077,25 @@ async def cmd_mog(msg: Message) -> None:
 def _card_keyboard(
     credits: dict[str, int] | None = None, user_id: int = 0
 ) -> InlineKeyboardMarkup:
-    """?????? ??? ???-?????????. ????????? ?????????? ??????? (?????????? ??????/??????)."""
+    """Кнопки под МОГ-карточкой. Учитывает подарочные кредиты (бесплатный реролл/студия)."""
     from game import growth as mog_growth
 
     cr = credits or {}
-    reroll_label = "?? ??? ???" + (" ? ????????? ??" if cr.get("reroll") else " ? 15 ?")
-    studio_label = "?? ??????" + (" ? ????????? ??" if cr.get("studio") else " ? 35 ?")
+    reroll_label = "🔄 Ещё раз" + (" — бесплатно 🎁" if cr.get("reroll") else " — 15 ⭐")
+    studio_label = "🎨 Студия" + (" — бесплатно 🎁" if cr.get("studio") else " — 35 ⭐")
     rows = [
         [
-            InlineKeyboardButton(text="?? ????????? (??????)", callback_data="duel_link"),
-            InlineKeyboardButton(text="?? ????? ?????", callback_data="arena_quick"),
+            InlineKeyboardButton(text="⚔️ Сразиться (ссылка)", callback_data="duel_link"),
+            InlineKeyboardButton(text="🏆 Общий баттл", callback_data="arena_quick"),
         ],
-        [InlineKeyboardButton(text="?? ????? 1?1 ? ????", callback_data="duel_new")],
+        [InlineKeyboardButton(text="⚔️ Дуэль 1×1 в чате", callback_data="duel_new")],
         [InlineKeyboardButton(text=reroll_label, callback_data="reroll")],
         [InlineKeyboardButton(text=studio_label, callback_data="studio")],
-        [InlineKeyboardButton(text="?? ????????", callback_data="gift")],
-        [InlineKeyboardButton(text="?? ???????? ? ??????", callback_data="card:make")],
-        [InlineKeyboardButton(text="?? ????????? ??????", callback_data="full_roast")],
-        [InlineKeyboardButton(text="?? ?????? ????? (????)", callback_data="weakspots")],
-        [InlineKeyboardButton(text="?? ?????? (???)", callback_data="metrics")],
+        [InlineKeyboardButton(text="🎁 Подарить", callback_data="gift")],
+        [InlineKeyboardButton(text="🖼 Карточка в сторис", callback_data="card:make")],
+        [InlineKeyboardButton(text="📊 Подробный разбор", callback_data="full_roast")],
+        [InlineKeyboardButton(text="🎯 Слабые места (неон)", callback_data="weakspots")],
+        [InlineKeyboardButton(text="🧬 Замеры (тех)", callback_data="metrics")],
     ]
     if user_id:
         try:
@@ -1106,23 +1106,23 @@ def _card_keyboard(
                 0,
                 [
                     InlineKeyboardButton(
-                        text="?? ??????? ?????",
-                        url=mog_growth.share_url(ref_url, "????? ???? ??? ??"),
+                        text="🔍 Проверь друга",
+                        url=mog_growth.share_url(ref_url, "Узнай свой МОГ 👇"),
                     )
                 ],
             )
-        except Exception:  # noqa: BLE001 ? ?????? ??????? ?????????????
+        except Exception:  # noqa: BLE001 — кнопка шеринга необязательна
             pass
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def _card_keyboard_for(user_id: int) -> InlineKeyboardMarkup:
-    """???????? ? ?????? ???????? ????? (???????? ?????????? ???)."""
+    """Карточка с учётом кредитов юзера (показать «бесплатно 🎁»)."""
     from game import db as mog_db
 
     try:
         credits = await mog_db.get_credits(user_id)
-    except Exception:  # noqa: BLE001 ? ?? ?? ???????? ??? ??????????
+    except Exception:  # noqa: BLE001 — БД не критична для клавиатуры
         credits = {}
     return _card_keyboard(credits, user_id)
 
@@ -1554,10 +1554,10 @@ async def _arena_refresh(bot: Bot, arena_id: int) -> None:
 
 
 async def _persist_roll(msg: Message, raw: bytes, score: float, tier: str) -> None:
-    """????? ???? ? ??: ??? ????? ?????/????? ???????, ??? ???? ?? ????.
+    """Пишет ролл в БД: без этого арена/дуэли считают, что фото не было.
 
-    ???? ? ??? ????? ?? ??, ??? ?? ???????? (?????????????????), ????? ?????
-    ?? ??????????? ? ???, ??? ??????? ?????? ??? ??????.
+    Балл и тир берём те же, что на карточке (детерминированные), чтобы табло
+    не расходилось с тем, что человек только что увидел.
     """
     import json as _json
 
@@ -1574,11 +1574,11 @@ async def _persist_roll(msg: Message, raw: bytes, score: float, tier: str) -> No
         result["crit"] = tier == "Mythic"
         result["failed"] = False
         await mog_db.add_roll(msg.from_user.id, result)
-    except Exception:  # noqa: BLE001 ? ??????? ?????? ?? ?????? ?????? ??????
+    except Exception:  # noqa: BLE001 — история роллов не должна ронять разбор
         log.exception("add_roll failed")
         return
 
-    # ?? ??????? ??????? + ?????? ??????? ????????????? ?? ?????? ???? ?????.
+    # 📈 Событие воронки + выдача награды пригласившему за первый ролл друга.
     try:
         await mog_db.log_event(
             msg.from_user.id,
@@ -1589,7 +1589,7 @@ async def _persist_roll(msg: Message, raw: bytes, score: float, tier: str) -> No
         log.exception("roll event failed")
     try:
         inviter_id, granted = await mog_db.award_referral_on_roll(msg.from_user.id)
-    except Exception:  # noqa: BLE001 ? ???-????? ?? ?????? ?????? ??????
+    except Exception:  # noqa: BLE001 — реф-бонус не должен ломать разбор
         log.exception("referral award failed")
         return
     if not inviter_id:
@@ -1608,12 +1608,12 @@ async def _persist_roll(msg: Message, raw: bytes, score: float, tier: str) -> No
             try:
                 await bot.send_message(
                     inviter_id,
-                    "?? <b>???? ???? ?????? ?????? ???-?????!</b>\n"
-                    "???? <b>+1 ????</b> ?? ??????????? ? ?? ??? ?? ?????. "
-                    "????? ???? ??? ??? /mog ? ????.",
+                    "🎉 <b>Твой друг сделал первый МОГ-замер!</b>\n"
+                    "Тебе <b>+1 ролл</b> за приглашение — он уже на счету. "
+                    "Кидай фото или жми /mog в чате.",
                     parse_mode="HTML",
                 )
-            except Exception:  # noqa: BLE001 ? ???? ??? ????????????? ????
+            except Exception:  # noqa: BLE001 — юзер мог заблокировать бота
                 log.warning("referral notify failed for %s", inviter_id)
 
 async def _apply_arena_photo(msg: Message, bot: Bot, score: float, tier: str) -> None:
@@ -2292,22 +2292,35 @@ async def on_tt_cancel(cb: CallbackQuery, bot: Bot) -> None:
 async def cmd_buy(msg: Message) -> None:
     """Магазин: список товаров за Telegram Stars."""
     from game import config as mog_config
+    from game import nye as mog_nye
 
+    active_nye = mog_nye.is_active()
+    items = [
+        (key, p)
+        for key, p in mog_config.STARS_CATALOG.items()
+        if not p.get("nye_only") or active_nye
+    ]
+    # Сезонный пак первым, остальное — в порядке каталога.
+    items.sort(key=lambda kv: 0 if kv[1].get("nye_only") else 1)
     rows = [
         [
             InlineKeyboardButton(
                 text=f"{p['title']} — {p['stars']} ⭐", callback_data=f"buy:{key}"
             )
         ]
-        for key, p in mog_config.STARS_CATALOG.items()
+        for key, p in items
     ]
+    head = "🛒 <b>Магазин MOG</b>\nОплата в Telegram Stars ⭐. "
+    if active_nye:
+        head += (
+            f"🎄 Новогодний сезон {mog_nye.year()}: сезонный пак доступен "
+            "до 8 января."
+        )
+    else:
+        head += "Роллы — на случай, когда 3 бесплатных мало."
     await msg.answer(
-        "🛒 <b>Магазин MOG</b>\nОплата в Telegram Stars ⭐. "
-        "Роллы — на случай, когда 3 бесплатных мало.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-        parse_mode="HTML",
+        head, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML"
     )
-
 
 @dp.callback_query(F.data.startswith("buy:"))
 async def on_buy(cb: CallbackQuery, bot: Bot) -> None:
@@ -2565,13 +2578,13 @@ async def on_paid(msg: Message, bot: Bot) -> None:
             "paid",
             _json.dumps({"product": product_key or "", "stars": int(sp.total_amount or 0)}),
         )
-    except Exception:  # noqa: BLE001 ? ????????? ?? ?????? ?????? ?????? ??????
+    except Exception:  # noqa: BLE001 — аналитика не должна ломать выдачу товара
         log.exception("paid event failed")
     try:
         from game import backup as _mog_backup
 
         _mog_backup.request_snapshot("paid")
-    except Exception:  # noqa: BLE001 ? ????? ?? ?????? ?????? ?????? ??????
+    except Exception:  # noqa: BLE001 — бэкап не должен ломать выдачу товара
         pass
     if product_key == "reroll" and paid_uid:
         await _do_reroll(msg, paid_uid)
@@ -3009,6 +3022,7 @@ async def _send_story_card(msg: Message, user) -> bool:
     """Вертикальная карточка из последнего разбора: фото, балл, тир, вердикт."""
     from game import db as mog_db
     from game import share_card as mog_share
+    from game import nye as mog_nye
 
     data = _pending_photo(user.id)
     try:
@@ -3041,6 +3055,8 @@ async def _send_story_card(msg: Message, user) -> bool:
             verdict=line,
             handle=handle,
             link=link,
+            festive=mog_nye.is_active(),
+            year=mog_nye.year(),
         )
     except Exception:  # noqa: BLE001 — рендер не должен ронять ответ
         log.exception("story card render failed")
@@ -3048,7 +3064,7 @@ async def _send_story_card(msg: Message, user) -> bool:
         return False
     token = _story_keep(card)
     share_url = mog_growth.share_url(
-        ref_url, f"??? ??? {_fmt(score)} ? {tier}. ? ?????"
+        ref_url, f"Мой МОГ {_fmt(score)} · {tier}. А твой?"
     )
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -3071,7 +3087,7 @@ async def _send_story_card(msg: Message, user) -> bool:
     )
     try:
         await mog_db.log_event(user.id, "story_card", tier)
-    except Exception:  # noqa: BLE001 ? ????????? ?? ?????? ?????? ????????
+    except Exception:  # noqa: BLE001 — аналитика не должна ломать карточку
         log.exception("story event failed")
     return True
 
@@ -3284,6 +3300,24 @@ def _battle_bar(W: int, H: int, battle: dict):
     return bar, h
 
 
+def _nye_chip_active() -> bool:
+    try:
+        from game import nye as mog_nye
+
+        return bool(mog_nye.is_active())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _nye_chip_year() -> str:
+    try:
+        from game import nye as mog_nye
+
+        return mog_nye.year()
+    except Exception:  # noqa: BLE001
+        return "2027"
+
+
 def _mog_stamp(photo_bytes: bytes, score: float, tier: str, battle: dict | None = None) -> bytes:
     """Фото + неон-печать «МОГ <балл> · тир» в правом нижнем углу (JPEG bytes).
 
@@ -3386,6 +3420,25 @@ def _mog_stamp(photo_bytes: bytes, score: float, tier: str, battle: dict | None 
     if py < margin:  # над табло места нет (панорама) — уходим в верхний угол
         py = margin
     overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    if _nye_chip_active():
+        try:
+            od = ImageDraw.Draw(overlay)
+            ny_txt = _nye_chip_year()
+            ny_font = _load_font(max(10, int(min(W, H) * 0.035)))
+            nb = od.textbbox((0, 0), ny_txt, font=ny_font)
+            nw, nh = nb[2] - nb[0], nb[3] - nb[1]
+            npad = max(4, int(nh * 0.45))
+            nx0, ny0 = margin, margin
+            od.rounded_rectangle(
+                [nx0, ny0, nx0 + nw + npad * 2 + 6, ny0 + nh + npad * 2 - 2],
+                radius=max(6, (nh + npad * 2) // 2),
+                fill=pal.TEAL_0 + (170,),
+                outline=pal.MINT + (220,),
+                width=2,
+            )
+            od.text((nx0 + npad + 3, ny0 + npad - nb[1]), ny_txt, font=ny_font, fill=pal.MINT + (255,))
+        except Exception:  # noqa: BLE001 — сезонный чип не должен ломать печать
+            log.exception("nye chip failed")
     if bar is not None and banner_h:
         overlay.alpha_composite(bar, (0, H - banner_h))
     overlay.alpha_composite(glow, (px, py))
@@ -3402,19 +3455,19 @@ def _mog_stamp(photo_bytes: bytes, score: float, tier: str, battle: dict | None 
 
 
 def _owner_ids() -> set[int]:
-    """????????? ???? ?? OWNER_IDS / ADMIN_IDS (????? ???????/??????)."""
+    """Владельцы бота из OWNER_IDS / ADMIN_IDS (через запятую/пробел)."""
     raw = (os.getenv("OWNER_IDS", "") or "") + "," + (os.getenv("ADMIN_IDS", "") or "")
     return {int(x) for x in re.findall(r"\d+", raw)}
 
 
 async def _owner_gate(msg: Message) -> bool:
-    """True ? ????? ?????????? (???? ????????). ????? ????????????, ??? ?????????."""
+    """True — можно продолжать (юзер владелец). Иначе подсказывает, что настроить."""
     owners = _owner_ids()
     if owners:
         return msg.from_user.id in owners
     await msg.answer(
-        "OWNER_IDS ?? ????? ? ?????????. ???? Telegram id: "
-        f"<code>{msg.from_user.id}</code> ? ?????? ??? ? OWNER_IDS ?? Render.",
+        "OWNER_IDS не задан в окружении. Твой Telegram id: "
+        f"<code>{msg.from_user.id}</code> — добавь его в OWNER_IDS на Render.",
         parse_mode="HTML",
     )
     return False
@@ -3451,18 +3504,18 @@ async def cmd_src(msg: Message) -> None:
 
 def _growth_block(b: dict) -> str:
     return (
-        f"?? ?????: <b>{b['new_users']}</b> ? ?? ???????: {b['starts']}\n"
-        f"?? ??????: <b>{b['rolls']}</b> ? ?? ????????: {b['active_users']}\n"
-        f"?? ???-???????: {b['ref_start']} ? ? ???-??????????: {b['ref_award']}\n"
-        f"?? ??????: {b['story_card']} ? ?? ???????: {b['paywall_view']}\n"
-        f"?? ??????: {b['invoice_sent']} ? ?? ?????: <b>{b['paid']}</b> "
-        f"({b['payers']} ???., {b['stars']} ?)"
+        f"👥 новых: <b>{b['new_users']}</b> · 🎬 стартов: {b['starts']}\n"
+        f"🎲 роллов: <b>{b['rolls']}</b> · 🔥 активных: {b['active_users']}\n"
+        f"🔗 реф-стартов: {b['ref_start']} · ✅ реф-начислений: {b['ref_award']}\n"
+        f"🖼 сторис: {b['story_card']} · 👀 пейволл: {b['paywall_view']}\n"
+        f"🧾 счетов: {b['invoice_sent']} · 💰 оплат: <b>{b['paid']}</b> "
+        f"({b['payers']} чел., {b['stars']} ⭐)"
     )
 
 
-@dp.message(Command("stats", "?????"))
+@dp.message(Command("stats", "статы"))
 async def cmd_stats(msg: Message) -> None:
-    """?????? ??????? (?????????): ?????, ?????, ????, ??????, ??????."""
+    """Сводка воронки (владельцу): новые, роллы, рефы, шеринг, оплаты."""
     if not await _owner_gate(msg):
         return
     from game import db as mog_db
@@ -3471,12 +3524,12 @@ async def cmd_stats(msg: Message) -> None:
         st = await mog_db.growth_stats()
     except Exception:  # noqa: BLE001
         log.exception("growth_stats failed")
-        await msg.answer("?? ???? ????????? ??????????.")
+        await msg.answer("Не смог посчитать статистику.")
         return
     await msg.answer(
-        "?? <b>MOG ? ???????</b>\n\n<b>???????:</b>\n"
+        "📈 <b>MOG — воронка</b>\n\n<b>Сегодня:</b>\n"
         + _growth_block(st["today"])
-        + "\n\n<b>?? ??? ?????:</b>\n"
+        + "\n\n<b>За всё время:</b>\n"
         + _growth_block(st["all"]),
         parse_mode="HTML",
     )
@@ -3484,7 +3537,7 @@ async def cmd_stats(msg: Message) -> None:
 
 @dp.message(Command("backup"))
 async def cmd_backup(msg: Message) -> None:
-    """?????? ??????? ?? ? Cloudflare KV (?????????)."""
+    """Ручной снапшот БД в Cloudflare KV (владельцу)."""
     if not await _owner_gate(msg):
         return
     from game import backup as mog_backup
@@ -3492,14 +3545,14 @@ async def cmd_backup(msg: Message) -> None:
     res = await mog_backup.snapshot_now("manual")
     if res.get("ok"):
         await msg.answer(
-            f"?? ??????? ?????: <b>{res['size'] / 1024:.1f} ??</b>",
+            f"💾 Снапшот готов: <b>{res['size'] / 1024:.1f} КБ</b>",
             parse_mode="HTML",
         )
     elif res.get("skipped") == "disabled":
-        await msg.answer("????? ???????? (MOG_BACKUP_ENABLED / CF env ?? ??????).")
+        await msg.answer("Бэкап выключен (MOG_BACKUP_ENABLED / CF env не заданы).")
     else:
         await msg.answer(
-            f"?? ??????? ?? ??????: <code>{_esc(str(res.get('error', 'unknown')))}</code>",
+            f"⚠️ Снапшот не удался: <code>{_esc(str(res.get('error', 'unknown')))}</code>",
             parse_mode="HTML",
         )
 
@@ -4062,30 +4115,45 @@ async def _dup_notice(msg: Message, seen: dict) -> None:
 
 
 async def _send_paywall(msg: Message, user_id: int, reason: str = "no_rolls") -> None:
-    """?????? ???????: ?????????? ????? ????????? ? ???? ?? Stars."""
+    """Мягкий пейволл: бесплатные роллы кончились → паки за Stars."""
     from game import db as mog_db
 
     try:
         await mog_db.log_event(user_id, "paywall_view", reason)
-    except Exception:  # noqa: BLE001 ? ????????? ?? ?????? ?????? ???????
+    except Exception:  # noqa: BLE001 — аналитика не должна ломать пейволл
         log.exception("paywall event failed")
     rows = [
-        [InlineKeyboardButton(text="?? 5 ?????? ? 25 ?", callback_data="buy:rolls_5")],
-        [InlineKeyboardButton(text="?? 25 ?????? ? 99 ? (????????)", callback_data="buy:rolls_25")],
-        [InlineKeyboardButton(text="?? 100 ?????? ? 299 ?", callback_data="buy:rolls_100")],
+        [InlineKeyboardButton(text="🎒 5 роллов — 25 ⭐", callback_data="buy:rolls_5")],
+        [InlineKeyboardButton(text="🎁 25 роллов — 99 ⭐ (выгоднее)", callback_data="buy:rolls_25")],
+        [InlineKeyboardButton(text="👑 100 роллов — 299 ⭐", callback_data="buy:rolls_100")],
     ]
+    try:
+        from game import nye as mog_nye
+
+        if mog_nye.is_active():
+            rows.insert(
+                0,
+                [
+                    InlineKeyboardButton(
+                        text="🎄 Новогодний пак: 25 роллов + крит — 99 ⭐",
+                        callback_data="buy:nye_pack",
+                    )
+                ],
+            )
+    except Exception:  # noqa: BLE001
+        pass
     await msg.answer(
-        "?? <b>?????????? ????? ?? ??????? ?????????.</b>\n\n"
-        "?????? ????? ??? 3 ? ??? ????????? ?????? ?? Telegram Stars ?:\n"
-        "? 5 ?????? ? 25 ?\n? 25 ?????? ? 99 ?\n? 100 ?????? ? 299 ?\n\n"
-        "?????????? ????? ?? ??????? ? ???????? ????? ??????????.",
+        "🎰 <b>Бесплатные роллы на сегодня кончились.</b>\n\n"
+        "Завтра будет ещё 3 — или продолжай сейчас за Telegram Stars ⭐:\n"
+        "• 5 роллов — 25 ⭐\n• 25 роллов — 99 ⭐\n• 100 роллов — 299 ⭐\n\n"
+        "Оплаченные роллы не сгорают и тратятся после бесплатных.",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
 
 async def _ensure_roll_or_paywall(msg: Message, user_id: int) -> bool:
-    """True ? ???? ???? (??? ?????? ?????????). False ? ??????? ??? ?????????."""
+    """True — ролл есть (или лимиты выключены). False — пейволл уже отправлен."""
     from game import config as mog_config
     from game import db as mog_db
 
@@ -4093,7 +4161,7 @@ async def _ensure_roll_or_paywall(msg: Message, user_id: int) -> bool:
         return True
     try:
         ok = await mog_db.has_roll(user_id)
-    except Exception:  # noqa: BLE001 ? ??? ???? ?? ?? ????????? ??????
+    except Exception:  # noqa: BLE001 — при сбое БД не блокируем разбор
         log.exception("has_roll failed")
         return True
     if ok:
@@ -4106,7 +4174,7 @@ async def _ensure_roll_or_paywall(msg: Message, user_id: int) -> bool:
 
 
 async def _consume_roll(user_id: int) -> bool:
-    """????????? ???? ???? (???? ?????? ????????)."""
+    """Списывает один ролл (если лимиты включены)."""
     from game import config as mog_config
     from game import db as mog_db
 
@@ -4156,7 +4224,7 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
         await _send_mog_card(msg, raw, score, tier, battle=battle_view)
         return
 
-    # ?? ?????????: ??? ????? ? ???????. ????????? ???? ???? ??? ???????? ??? ????????.
+    # 🎰 Экономика: без ролла — пейволл. Повторные фото выше уже показаны без списания.
     if not await _ensure_roll_or_paywall(msg, msg.from_user.id):
         try:
             await mog_db.forget_photo(msg.chat.id, phash)
@@ -4214,7 +4282,7 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
             return
 
         # ⚔️ ДУЭЛЬ: фото закрывает бой — только после того, как лицо подтвердилось.
-        # ?? ????????? ???? ?????? ????? ????????????? ???? (????????/??? ? ?????????).
+        # 💸 Списываем ролл только после подтверждения лица (документ/кот — бесплатно).
         if not charged:
             if not await _consume_roll(msg.from_user.id):
                 try:
@@ -4243,6 +4311,16 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
             log.exception("streak failed")
             streak = 0
         mog_line += _streak_line(streak)
+        try:
+            from game import nye as mog_nye
+
+            if mog_nye.is_active():
+                mog_line += (
+                    f"\n🎄 <b>Предсказание на {mog_nye.year()}:</b> "
+                    + _esc(mog_nye.prediction_for(tier, score))
+                )
+        except Exception:  # noqa: BLE001 — предсказание не должно ломать разбор
+            log.exception("nye prediction failed")
 
         # 💾 Сохраняем ролл в БД. Без этого арена и дуэли «не видят» фото:
         # get_best_roll() возвращает пустоту, и вход в игру ругается «сначала фото».
@@ -4421,7 +4499,7 @@ async def main() -> None:
     try:
         _restore = await mog_backup.restore_if_needed()
         log.info("db restore: %s", _restore)
-    except Exception:  # noqa: BLE001 ? ????? ?? ?????? ?????? ??????
+    except Exception:  # noqa: BLE001 — бэкап не должен мешать старту
         log.exception("db restore failed")
     await mog_db.init_db()
     try:

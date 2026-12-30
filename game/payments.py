@@ -13,7 +13,7 @@ import uuid
 from aiogram import Bot
 from aiogram.types import LabeledPrice
 
-from . import config, db
+from . import config, db, nye
 
 log = logging.getLogger("mog-pay")
 
@@ -52,39 +52,45 @@ def validate_payload(payload: str) -> tuple[bool, str | None]:
         return True, None
     if product_key not in config.STARS_CATALOG:
         return False, "Товар не найден — попробуй ещё раз."
+    if config.STARS_CATALOG[product_key].get("nye_only") and not nye.is_active():
+        return False, "Сезонный товар недоступен"
     return True, None
 
 
 async def create_link(bot: Bot, product_key: str, user_id: int) -> str:
-    """?????? ?? ?????? ??? Mini App (Telegram.WebApp.openInvoice)."""
+    """Ссылка на оплату для Mini App (Telegram.WebApp.openInvoice)."""
     product = config.STARS_CATALOG[product_key]
+    if product.get("nye_only") and not nye.is_active():
+        raise ValueError("Сезонный товар недоступен")
     link = await bot.create_invoice_link(
         title=product["title"],
-        description="MOG ? ??????????????? ???? 18+",
+        description="MOG — развлекательная гача 18+",
         payload=_payload(product_key, user_id),
         currency=CURRENCY,
         prices=_prices(product),
     )
     try:
         await db.log_event(user_id, "invoice_sent", product_key)
-    except Exception:  # noqa: BLE001 ? ????????? ?? ?????? ?????? ??????
+    except Exception:  # noqa: BLE001 — аналитика не должна ломать оплату
         log.exception("invoice event failed")
     return link
 
 async def send_invoice(bot: Bot, chat_id: int, product_key: str, user_id: int) -> None:
-    """???? ????? ? ??? (??? ?????? ? ????)."""
+    """Счёт прямо в чат (для кнопки в боте)."""
     product = config.STARS_CATALOG[product_key]
+    if product.get("nye_only") and not nye.is_active():
+        raise ValueError("Сезонный товар недоступен")
     await bot.send_invoice(
         chat_id=chat_id,
         title=product["title"],
-        description="MOG ? ??????????????? ???? 18+",
+        description="MOG — развлекательная гача 18+",
         payload=_payload(product_key, user_id),
         currency=CURRENCY,
         prices=_prices(product),
     )
     try:
         await db.log_event(user_id, "invoice_sent", product_key)
-    except Exception:  # noqa: BLE001 ? ????????? ?? ?????? ?????? ??????
+    except Exception:  # noqa: BLE001 — аналитика не должна ломать оплату
         log.exception("invoice event failed")
 
 async def send_artifact_invoice(
@@ -104,7 +110,7 @@ async def send_artifact_invoice(
     )
     try:
         await db.log_event(user_id, "invoice_sent", f"artifact:{item}")
-    except Exception:  # noqa: BLE001 ? ????????? ?? ?????? ?????? ??????
+    except Exception:  # noqa: BLE001 — аналитика не должна ломать оплату
         log.exception("invoice event failed")
 
 

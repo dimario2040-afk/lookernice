@@ -98,6 +98,8 @@ def share_card(
     verdict: str = "",
     handle: str = "",
     link: str = "",
+    festive: bool = False,
+    year: str = "2027",
 ) -> bytes:
     """Вертикальная карточка результата. Возвращает JPEG bytes."""
     layer = Image.new("RGB", (W, H), TEAL_0)
@@ -126,6 +128,22 @@ def share_card(
             width=2,
         )
         d.text((MARGIN + 22, MARGIN + 15), tier.upper(), font=f_tier, fill=MINT)
+
+    # 🎄 Новогодний сезон: праздничный чип справа сверху.
+    if festive:
+        f_ny = _font(38)
+        ny_text = f"НОВЫЙ ГОД {year}"
+        ny_w = d.textlength(ny_text, font=f_ny)
+        x1 = W - MARGIN
+        x0 = int(x1 - ny_w - 44)
+        d.rounded_rectangle(
+            [x0, MARGIN, x1, MARGIN + 74],
+            radius=37,
+            fill=TEAL_1,
+            outline=MINT,
+            width=2,
+        )
+        d.text((x0 + 22, MARGIN + 16), ny_text, font=f_ny, fill=MINT)
 
     # Балл: два знака, огромно, с мятным свечением.
     score_text = fmt(score)

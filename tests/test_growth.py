@@ -155,7 +155,7 @@ def test_forget_user_cleans_events_and_referrals(fresh_db):
     async def scenario():
         await db.get_or_create_user(100)
         await db.get_or_create_user(200)
-        # 300 ? ?????, 200 ??? ?????????? ? ??????? ??? 200 ?? ???????????
+        # 300 — новый, 200 уже существует → реферал для 200 не засчитается
         assert await db.register_referral(200, 100) == "existing"
         assert await db.register_referral(300, 100) == "ok"
         await db.log_event(200, "start", "x")
