@@ -69,3 +69,13 @@ def test_grant_text_mentions_crit_autoapply():
 def test_crit_token_title_explains_effect():
     title = config.STARS_CATALOG["crit_token"]["title"]
     assert "Mythic" in title
+
+
+def test_owner_only_test_product(monkeypatch):
+    monkeypatch.setenv("OWNER_IDS", "316151942")
+    ok, err = payments.validate_payload("mog:test_1:316151942:abc")
+    assert ok is True and err is None
+    ok2, err2 = payments.validate_payload("mog:test_1:555:abc")
+    assert ok2 is False and err2
+    assert config.STARS_CATALOG["test_1"]["stars"] == 1
+    assert config.STARS_CATALOG["test_1"]["test_only"] is True

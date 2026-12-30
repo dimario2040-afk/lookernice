@@ -86,4 +86,11 @@ STARS_CATALOG = {
         "crit": 1,
         "nye_only": True,
     },
+    # 🧪 Тестовый товар только для владельца (OWNER_IDS): проверка оплаты за 1 ⭐.
+    "test_1": {
+        "title": "🧪 Тест оплаты: 5 роллов",
+        "stars": 1,
+        "rolls": 5,
+        "test_only": True,
+    },
 }

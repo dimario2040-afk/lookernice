@@ -2321,13 +2321,17 @@ async def cmd_buy(msg: Message) -> None:
     from game import nye as mog_nye
 
     active_nye = mog_nye.is_active()
+    is_owner = msg.from_user.id in _owner_ids()
     items = [
         (key, p)
         for key, p in mog_config.STARS_CATALOG.items()
-        if not p.get("nye_only") or active_nye
+        if (not p.get("nye_only") or active_nye)
+        and (not p.get("test_only") or is_owner)
     ]
-    # Сезонный пак первым, остальное — в порядке каталога.
-    items.sort(key=lambda kv: 0 if kv[1].get("nye_only") else 1)
+    # Для владельца тестовый товар первым, затем сезонный пак, остальное — по каталогу.
+    items.sort(
+        key=lambda kv: 0 if kv[1].get("test_only") else (1 if kv[1].get("nye_only") else 2)
+    )
     rows = [
         [
             InlineKeyboardButton(

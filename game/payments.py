@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
 import uuid
 
 from aiogram import Bot
@@ -16,6 +18,15 @@ from aiogram.types import LabeledPrice
 from . import config, db, nye
 
 log = logging.getLogger("mog-pay")
+
+
+def _is_owner(user_id: int) -> bool:
+    """Владелец ли это (для owner-only тестовых товаров)."""
+    raw = (os.getenv("OWNER_IDS", "") or "") + "," + (os.getenv("ADMIN_IDS", "") or "")
+    try:
+        return int(user_id) in {int(x) for x in re.findall(r"\d+", raw)}
+    except Exception:  # noqa: BLE001
+        return False
 
 CURRENCY = "XTR"  # Telegram Stars
 
@@ -52,7 +63,10 @@ def validate_payload(payload: str) -> tuple[bool, str | None]:
         return True, None
     if product_key not in config.STARS_CATALOG:
         return False, "Товар не найден — попробуй ещё раз."
-    if config.STARS_CATALOG[product_key].get("nye_only") and not nye.is_active():
+    product = config.STARS_CATALOG[product_key]
+    if product.get("test_only") and not _is_owner(user_id):
+        return False, "Тестовый товар доступен только владельцу."
+    if product.get("nye_only") and not nye.is_active():
         return False, "Сезонный товар недоступен"
     return True, None
 
@@ -60,6 +74,8 @@ def validate_payload(payload: str) -> tuple[bool, str | None]:
 async def create_link(bot: Bot, product_key: str, user_id: int) -> str:
     """Ссылка на оплату для Mini App (Telegram.WebApp.openInvoice)."""
     product = config.STARS_CATALOG[product_key]
+    if product.get("test_only") and not _is_owner(user_id):
+        raise ValueError("Тестовый товар доступен только владельцу")
     if product.get("nye_only") and not nye.is_active():
         raise ValueError("Сезонный товар недоступен")
     link = await bot.create_invoice_link(
@@ -78,6 +94,8 @@ async def create_link(bot: Bot, product_key: str, user_id: int) -> str:
 async def send_invoice(bot: Bot, chat_id: int, product_key: str, user_id: int) -> None:
     """Счёт прямо в чат (для кнопки в боте)."""
     product = config.STARS_CATALOG[product_key]
+    if product.get("test_only") and not _is_owner(user_id):
+        raise ValueError("Тестовый товар доступен только владельцу")
     if product.get("nye_only") and not nye.is_active():
         raise ValueError("Сезонный товар недоступен")
     await bot.send_invoice(
