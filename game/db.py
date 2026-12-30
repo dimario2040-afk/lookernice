@@ -751,6 +751,51 @@ async def start_counts(limit: int = 30) -> list[dict]:
     return [dict(r) for r in await cur.fetchall()]
 
 
+async def source_funnel(limit: int = 30) -> list[dict]:
+    """Воронка по меткам ?start=s_<src>: пришли → сделали ролл → оплатили → ⭐."""
+    assert _db is not None
+    cur = await _db.execute(
+        "SELECT src, COUNT(DISTINCT user_id) AS users, COUNT(*) AS starts"
+        " FROM starts GROUP BY src"
+    )
+    rows = [dict(r) for r in await cur.fetchall()]
+    if not rows:
+        return []
+    cur = await _db.execute("SELECT src, user_id FROM starts GROUP BY src, user_id")
+    src_users: dict[str, set[int]] = {}
+    for r in await cur.fetchall():
+        src_users.setdefault(str(r["src"]), set()).add(int(r["user_id"]))
+    cur = await _db.execute("SELECT DISTINCT user_id FROM rolls")
+    rolled = {int(r["user_id"]) for r in await cur.fetchall()}
+    cur = await _db.execute("SELECT user_id, meta FROM events WHERE name='paid'")
+    payers: dict[int, int] = {}
+    stars: dict[int, int] = {}
+    for r in await cur.fetchall():
+        uid = int(r["user_id"])
+        payers[uid] = payers.get(uid, 0) + 1
+        try:
+            meta = json.loads(r["meta"] or "{}")
+            stars[uid] = stars.get(uid, 0) + int(meta.get("stars") or 0)
+        except Exception:  # noqa: BLE001
+            pass
+    out = []
+    for row in rows:
+        src = str(row["src"])
+        us = src_users.get(src, set())
+        out.append(
+            {
+                "src": src,
+                "users": int(row["users"]),
+                "starts": int(row["starts"]),
+                "rolled": len(us & rolled),
+                "payers": len(us & set(payers)),
+                "stars": sum(stars.get(u, 0) for u in us),
+            }
+        )
+    out.sort(key=lambda x: (x["users"], x["rolled"], x["payers"]), reverse=True)
+    return out[:limit]
+
+
 async def forget_user(user_id: int) -> dict[str, int]:
     """«Забудь меня»: удаляет профиль, согласие, роллы, события и связанные записи.
 

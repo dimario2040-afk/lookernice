@@ -3578,32 +3578,32 @@ async def _owner_gate(msg: Message) -> bool:
 
 @dp.message(Command("src", "sources"))
 async def cmd_src(msg: Message) -> None:
-    """Счётчик входов по меткам ?start=s_<src>. Только владельцу."""
+    """Воронка по меткам ?start=s_<src>: пришли → ролл → оплата → ⭐. Только владельцу."""
     if not await _owner_gate(msg):
         return
     from game import db as mog_db
 
     try:
-        rows = await mog_db.start_counts(20)
+        rows = await mog_db.source_funnel(20)
     except Exception:  # noqa: BLE001
-        log.exception("start_counts failed")
+        log.exception("source_funnel failed")
         await msg.answer("Не смог прочитать источники.")
         return
     if not rows:
         await msg.answer(
             "Пока никто не пришёл по метке.\n"
-            "Ссылка для посева: <code>t.me/lookernice_bot?start=s_tiktok1</code>",
+            "Ссылка для посева: <code>t.me/lookernice_bot?start=s_ny2027_chat1</code>",
             parse_mode="HTML",
         )
         return
-    lines = ["📊 <b>Источники /start</b>", ""]
+    lines = ["📊 <b>Воронка по источникам</b>", "<i>метка — пришли · 🎲 ролл · 💰 оплаты (⭐)</i>", ""]
     for row in rows:
         lines.append(
             f"<code>{_esc(str(row['src']))}</code> — {row['users']} чел. "
-            f"({row['starts']} входов)"
+            f"({row['starts']} входов)\n"
+            f"   🎲 {row['rolled']} · 💰 {row['payers']} ({row['stars']} ⭐)"
         )
     await msg.answer("\n".join(lines), parse_mode="HTML")
-
 
 def _growth_block(b: dict) -> str:
     return (
