@@ -519,6 +519,21 @@ _T.update({
 })
 
 _T.update({
+    "paywall_btn_1": {
+        "ru": "🎯 Ещё 1 ролл — 15 ⭐",
+        "en": "🎯 1 more roll — 15 ⭐",
+        "zh": "🎯 再来 1 次 — 15 ⭐",
+    },
+    "story_hint": {
+        "ru": "🖼 +1 бесплатный ролл за карточку в сторис — /card",
+        "en": "🖼 +1 free roll for a story card — /card",
+        "zh": "🖼 生成快拍卡片 +1 次免费——/card",
+    },
+    "rolls_left_hint": {
+        "ru": "🎰 Осталось бесплатных роллов сегодня: {n}",
+        "en": "🎰 Free rolls left today: {n}",
+        "zh": "🎰 今天剩余免费次数：{n}",
+    },
     "thinking": {
         "ru": "🧠 Нейронка думает…",
         "en": "🧠 Thinking…",

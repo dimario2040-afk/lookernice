@@ -4489,6 +4489,7 @@ async def _send_paywall(msg: Message, user_id: int, reason: str = "no_rolls") ->
     except Exception:  # noqa: BLE001 — аналитика не должна ломать пейволл
         log.exception("paywall event failed")
     rows = [
+        [InlineKeyboardButton(text=mog_i18n.t(lang, "paywall_btn_1"), callback_data="buy:second_chance")],
         [InlineKeyboardButton(text=mog_i18n.t(lang, "paywall_btn_5"), callback_data="buy:rolls_5")],
         [InlineKeyboardButton(text=mog_i18n.t(lang, "paywall_btn_25"), callback_data="buy:rolls_25")],
         [InlineKeyboardButton(text=mog_i18n.t(lang, "paywall_btn_100"), callback_data="buy:rolls_100")],
@@ -4712,6 +4713,16 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
             mog_line += "\n" + mog_i18n.t(lang, "crit_used_line")
         if msg.from_user.id in _owner_ids():
             mog_line += "\n" + mog_i18n.t(lang, "dev_note_line")
+        else:
+            try:
+                from game import config as _mog_cfg
+
+                if _mog_cfg.ENFORCE_ROLLS:
+                    _u = await mog_db.get_or_create_user(msg.from_user.id)
+                    _left = int(_u.get("rolls_left") or 0) + int(_u.get("bonus_rolls") or 0)
+                    mog_line += "\n" + mog_i18n.t(lang, "rolls_left_hint", n=max(0, _left))
+            except Exception:  # noqa: BLE001 — подсказка не должна ломать разбор
+                log.exception("rolls left hint failed")
 
         # 💾 Сохраняем ролл в БД. Без этого арена и дуэли «не видят» фото:
         # get_best_roll() возвращает пустоту, и вход в игру ругается «сначала фото».
@@ -4731,7 +4742,8 @@ async def _process_photo(msg: Message, bot: Bot, raw: bytes, user=None) -> None:
         if simple:
             # Футер-вирус: подталкиваем переслать другу (ретеншн).
             await msg.answer(
-                simple + mog_line + "\n\n" + mog_i18n.t(lang, "photo_footer"),
+                simple + mog_line + "\n\n" + mog_i18n.t(lang, "photo_footer")
+                + "\n" + mog_i18n.t(lang, "story_hint"),
                 reply_markup=kb,
                 parse_mode="HTML",
             )
